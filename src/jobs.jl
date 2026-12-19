@@ -29,6 +29,13 @@ _default_n_qubits(c::HeliosConfig)     = c.emulator_config === nothing ?
     nothing : c.emulator_config.n_qubits
 _default_n_qubits(::AbstractBackendConfig) = nothing
 
+_default_max_cost(c::HeliosConfig)     = c.max_cost
+_default_max_cost(c::QuantinuumConfig) = c.max_cost
+_default_max_cost(::AbstractBackendConfig) = nothing
+
+_default_user_group(c::QuantinuumConfig) = c.user_group
+_default_user_group(::AbstractBackendConfig) = nothing
+
 """
     start_execute_job(programs, n_shots, backend_config; name, project = nothing, description = "", properties = nothing, valid_check = true, language = "AUTO", wasm_module_id = nothing, gpu_decoder_config_id = nothing, user_group = nothing, target_region = nothing, max_cost = nothing, n_qubits = nothing, compiler_version = nothing, client = default_client()) -> ExecuteJobRef
 
@@ -60,8 +67,12 @@ function start_execute_job(
 
     eff_nq = n_qubits === nothing ?
         _default_n_qubits(backend_config) : n_qubits
+    eff_cost = max_cost === nothing ?
+        _default_max_cost(backend_config) : max_cost
+    eff_ug = user_group === nothing ?
+        _default_user_group(backend_config) : String(user_group)
     shots_vec = _normalize_vec(n_shots, n, "n_shots"; allow_nothing = true)
-    cost_vec  = _normalize_vec(max_cost, n, "max_cost"; allow_nothing = true)
+    cost_vec  = _normalize_vec(eff_cost, n, "max_cost"; allow_nothing = true)
     nq_vec    = _normalize_vec(eff_nq, n, "n_qubits"; allow_nothing = true)
 
     items = Dict{String,Any}[]
@@ -89,8 +100,7 @@ function start_execute_job(
         "definition"  => Dict{String,Any}(
             "job_definition_type"   => "execute_job_definition",
             "backend_config"        => to_dict(backend_config),
-            "user_group"            => user_group === nothing ? nothing :
-                String(user_group),
+            "user_group"            => eff_ug,
             "target_region"         => _resolve_region(target_region),
             "valid_check"           => valid_check,
             "language"              => String(language),

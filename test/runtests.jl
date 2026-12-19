@@ -869,7 +869,7 @@ end
         end
     end
 
-    @testset "Auto n_qubits & Default Sort" begin
+    @testset "Auto Config Inheritance & Default Sort" begin
         proj_id = uuid4()
         hugr_id = uuid4()
         job_id  = uuid4()
@@ -916,6 +916,18 @@ end
 
         start_execute_job(href, 10, HeliosConfig(; system_name = "Helios-1"); name = "h2", project = proj, client = cl)
         @test !haskey(last_body[]["data"]["attributes"]["definition"]["items"][1], "n_qubits")
+        @test !haskey(last_body[]["data"]["attributes"]["definition"]["items"][1], "max_cost")
+
+        start_execute_job(href, 10, HeliosConfig(; system_name = "Helios-1", max_cost = 5.0); name = "h3", project = proj, client = cl)
+        @test last_body[]["data"]["attributes"]["definition"]["items"][1]["max_cost"] == 5.0
+
+        start_execute_job(href, 10, HeliosConfig(; system_name = "Helios-1", max_cost = 5.0); name = "h4", project = proj, max_cost = 12.5, client = cl)
+        @test last_body[]["data"]["attributes"]["definition"]["items"][1]["max_cost"] == 12.5
+
+        qcfg = QuantinuumConfig(; device_name = "H2-1", max_cost = 3.0, user_group = "grp")
+        start_execute_job(href, 10, qcfg; name = "q1", project = proj, client = cl)
+        @test last_body[]["data"]["attributes"]["definition"]["items"][1]["max_cost"] == 3.0
+        @test last_body[]["data"]["attributes"]["definition"]["user_group"] == "grp"
 
         list_jobs(; project = proj, client = cl)
         list_hugrs(; project = proj, client = cl)
