@@ -1,0 +1,7 @@
+[deps]
+Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+QNexus = "c8e41b2a-9f3d-4c71-8e62-5d1a4b90e3f7"
+
+[compat]
+Documenter = "1"
+julia = "1.10"
