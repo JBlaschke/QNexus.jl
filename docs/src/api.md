@@ -173,6 +173,27 @@ list_devices
 device_status
 ```
 
+## Tables & Display
+
+```@docs
+NexusTable
+to_row
+to_table
+df
+```
+
+## Submodule Namespaces
+
+```@docs
+QNexus.auth
+QNexus.devices
+QNexus.projects
+QNexus.hugr
+QNexus.jobs
+QNexus.results
+QNexus.context
+```
+
 ## Index
 
 ```@index

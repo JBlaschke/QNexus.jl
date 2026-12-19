@@ -771,4 +771,98 @@ end
         end
     end
 
+    @testset "Tables, df() & Submodules" begin
+        dev = Device("Quantinuum", "H2-1E <beta>&\"1\"", true, Dict{String,Any}())
+        proj = ProjectRef(
+            uuid4(), Annotations(; name = "p-tab", description = "desc"),
+            nothing, false
+        )
+        href = HUGRRef(uuid4(), Annotations(; name = "h-tab"), proj)
+        st = JobStatus(COMPLETED, "ok", nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, 2.5)
+        job = ExecuteJobRef(uuid4(), Annotations(; name = "j-tab"), COMPLETED, "ok", st, proj, nothing)
+
+        # to_row / to_table / df on non-empty & empty typed vectors
+        @test to_row(dev).device_name == "H2-1E <beta>&\"1\""
+        @test length(to_table([dev])) == 1
+        @test length(to_table(st)) == 1
+
+        t_dev = df([dev])
+        @test length(t_dev) == 1
+        @test !isempty(t_dev)
+        @test t_dev.backend_name == ["Quantinuum"]
+        @test propertynames(t_dev) == (:device_name, :backend_name, :nexus_hosted)
+        @test_throws ArgumentError t_dev.nonexistent
+
+        plain = sprint(show, MIME("text/plain"), t_dev)
+        @test occursin("device_name", plain)
+        @test occursin("Quantinuum", plain)
+
+        html = sprint(show, MIME("text/html"), t_dev)
+        @test occursin("<table>", html)
+        @test occursin("&lt;beta&gt;&amp;&quot;1&quot;", html)
+
+        # Empty vector preserves schema & renders cleanly
+        t_empty = df(Device[])
+        @test isempty(t_empty)
+        @test t_empty.device_name == Any[]
+        @test occursin("(0 rows)", sprint(show, MIME("text/plain"), t_empty))
+        @test occursin("(0 rows)", sprint(show, MIME("text/html"), t_empty))
+        @test occursin("<th>device_name</th>", sprint(show, MIME("text/html"), Device[]))
+
+        @test propertynames(df(ProjectRef[])) ==
+            (:name, :description, :id, :archived, :created, :modified)
+        @test propertynames(df([href])) ==
+            (:name, :description, :id, :project, :created, :modified)
+        @test propertynames(df([job])) ==
+            (:name, :job_type, :status, :message, :cost, :id, :project, :created)
+        @test propertynames(df(st)) ==
+            (:status, :message, :cost, :queue_position, :error_detail)
+
+        # Friendly issuer symbol expansion + submodule forwarding
+        seen_url = Ref("")
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+        tr = (method, url, headers, body) -> begin
+            seen_url[] = url
+            if occursin("/api/v5/available_devices", url)
+                return json_resp(
+                    200,
+                    [
+                        Dict(
+                            "is_local" => false,
+                            "backend_info_list" => [
+                                Dict("name" => "QuantinuumBackend", "device_name" => "H2-1")
+                            ]
+                        )
+                    ]
+                )
+            elseif occursin("/api/auth/tokens", url) || endswith(url, "/auth/tokens")
+                return json_resp(200, Dict("token_status" => Dict("ttl" => 99999)))
+            elseif occursin("/api/jobs/v1beta3/", url)
+                return json_resp(200, Dict("status" => "COMPLETED", "message" => "done"))
+            elseif occursin("/api/projects/v1beta2", url)
+                return json_resp(200, Dict("data" => [make_project_data(proj.id, "p-tab")], "links" => Dict("next" => nothing)))
+            elseif occursin("/api/hugr/v1beta2", url)
+                return json_resp(201, Dict("data" => make_hugr_data(href.id, "h", proj.id, base64encode(Vector{UInt8}(codeunits("HUGRiHJv)@x")))), "included" => [make_project_data(proj.id, "p-tab")]))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        cl = NexusClient(; config = cfg, access_token = "t", refresh_token = "o", transport = tr, load_tokens = false)
+
+        devs = QNexus.devices.get_all(; issuers = [:quantinuum], client = cl)
+        @test length(devs) == 1
+        @test occursin("backend=QuantinuumConfig", seen_url[])
+        @test_throws ArgumentError list_devices(; issuers = [:unknown], client = cl)
+
+        @test QNexus.auth.is_logged_in(; client = cl) == true
+        @test QNexus.projects.get_or_create("p-tab"; client = cl).id == proj.id
+        @test QNexus.hugr.upload(Vector{UInt8}(codeunits("HUGRiHJv)@x")); name = "h", project = proj, client = cl).id == href.id
+        @test QNexus.jobs.status(job; client = cl).status == COMPLETED
+        QNexus.context.with_project(proj) do
+            @test QNexus.context.get_active_project() === proj
+        end
+    end
+
 end

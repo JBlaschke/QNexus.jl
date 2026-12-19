@@ -1,19 +1,48 @@
 # Device discovery and status endpoints
 
+const _ISSUER_CONFIGS = Dict{Symbol,Vector{String}}(
+    :quantinuum => ["QuantinuumConfig"],
+    :qiskit     => [
+        "IBMQEmulatorConfig", "AerConfig", "AerStateConfig", "AerUnitaryConfig"
+    ],
+    :qulacs     => ["QulacsConfig"]
+)
+
+function _expand_issuers(issuers)
+    out = String[]
+    for x in issuers
+        if x isa Symbol
+            key = Symbol(lowercase(string(x)))
+            haskey(_ISSUER_CONFIGS, key) || throw(ArgumentError(
+                "Unknown issuer symbol $(repr(x)); expected :quantinuum, " *
+                ":qiskit, :qulacs, or a backend config name string."
+            ))
+            append!(out, _ISSUER_CONFIGS[key])
+        else
+            push!(out, String(x))
+        end
+    end
+    return out
+end
+
 """
     list_devices(; issuers = nothing, aws_region = nothing, nexus_hosted = nothing, client = default_client()) -> Vector{Device}
 
 Fetch available execution devices via `GET /api/v5/available_devices`.
+`issuers` accepts symbols (`:quantinuum`, `:qiskit`, `:qulacs`) or backend
+config name strings (e.g. `"QuantinuumConfig"`).
 """
 function list_devices(;
-            issuers::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            issuers::Union{
+                AbstractVector{<:Union{Symbol,AbstractString}},Nothing
+            } = nothing,
             aws_region::Union{AbstractString,Nothing} = nothing,
             nexus_hosted::Union{Bool,Nothing}         = nothing,
             client::NexusClient = default_client()
         )::Vector{Device}
     params = Pair{String,Any}[]
     if issuers !== nothing
-        push!(params, "backend" => [String(x) for x in issuers])
+        push!(params, "backend" => _expand_issuers(issuers))
     end
     if aws_region !== nothing
         push!(params, "region" => String(aws_region))

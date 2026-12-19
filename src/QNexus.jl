@@ -28,6 +28,8 @@ include("hugr.jl")
 include("results.jl")
 include("jobs.jl")
 include("devices.jl")
+include("tables.jl")
+include("submodules.jl")
 
 # Exceptions
 export QNexusError, AuthenticationError
@@ -88,5 +90,8 @@ export counts, bitstring_counts, z_expectation, mean_result
 
 # Devices
 export list_devices, device_status
+
+# Tables & Display
+export NexusTable, to_row, to_table, df
 
 end # module QNexus

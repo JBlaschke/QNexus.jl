@@ -64,3 +64,17 @@ end
 ```
 
 Or use [`execute`](@ref) to upload, submit, wait, and download in a single call.
+
+## Python `qnexus`-Style Submodules & Tables
+
+You can also mirror Python `qnexus` using submodule namespaces and
+[`df`](@ref) (which renders as an HTML table in Jupyter and converts to a
+`DataFrames.DataFrame` when `DataFrames.jl` is loaded):
+
+```julia
+import QNexus as qnx
+
+qnx.auth.login()
+qnx.devices.get_all() |> qnx.df
+qnx.projects.get_all() |> qnx.df
+```

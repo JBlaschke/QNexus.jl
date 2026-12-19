@@ -57,6 +57,17 @@ end
 
 Note: both `Guppy` and `QNexus` export `counts`, `bitstring_counts`, `z_expectation`, and `mean_result` for their respective result types, so qualify them (e.g., `QNexus.bitstring_counts`) when both packages are loaded.
 
+### Python `qnexus`-Style Namespaces & Tables
+
+If you prefer the Python `qnexus` layout, `QNexus.jl` also provides matching submodules and a zero-dependency `df(...)` table helper (with automatic HTML table rendering in Jupyter and optional `DataFrames.DataFrame` conversion when `DataFrames.jl` is loaded):
+
+```julia
+import QNexus as qnx
+
+qnx.login()
+qnx.devices.get_all() |> qnx.df
+```
+
 ---
 
 ## Running Tests
