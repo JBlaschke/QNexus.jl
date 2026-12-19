@@ -1,0 +1,15 @@
+[deps]
+Guppy = "7a3e9c41-5b2d-4f86-9e14-2c8a71d0f6b3"
+HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+QNexus = "c8e41b2a-9f3d-4c71-8e62-5d1a4b90e3f7"
+URIs = "5c2747f8-b7ea-4ff2-ba2e-563bfd36b1d4"
+UUIDs = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
+
+[compat]
+Guppy = "0.1"
+HTTP = "1, 2"
+JSON = "0.21, 1"
+QNexus = "0.1"
+URIs = "1"
+julia = "1.10"

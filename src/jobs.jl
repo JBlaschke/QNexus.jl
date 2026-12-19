@@ -36,12 +36,42 @@ _default_max_cost(::AbstractBackendConfig) = nothing
 _default_user_group(c::QuantinuumConfig) = c.user_group
 _default_user_group(::AbstractBackendConfig) = nothing
 
+function _apply_batch_context(cfg::AbstractBackendConfig)
+    active_bid = get_active_batch_id()
+    active_bid === nothing && return cfg
+    active_mbc = get_active_max_batch_cost()
+    if cfg isa HeliosConfig && cfg.batch_id === nothing
+        mbc = cfg.max_batch_cost !== nothing ? cfg.max_batch_cost : active_mbc
+        return HeliosConfig(
+            cfg.system_name, cfg.emulator_config, cfg.max_cost,
+            true, active_bid, mbc, cfg.options
+        )
+    elseif cfg isa QuantinuumConfig && cfg.batch_id === nothing
+        mbc = cfg.max_batch_cost !== nothing ? cfg.max_batch_cost : active_mbc
+        return QuantinuumConfig(
+            cfg.device_name, true, active_bid,
+            cfg.max_cost, mbc, cfg.noisy_simulation,
+            cfg.compiler_options, cfg.user_group
+        )
+    end
+    return cfg
+end
+
 """
-    start_execute_job(programs, n_shots, backend_config; name, project = nothing, description = "", properties = nothing, valid_check = true, language = "AUTO", wasm_module_id = nothing, gpu_decoder_config_id = nothing, user_group = nothing, target_region = nothing, max_cost = nothing, n_qubits = nothing, compiler_version = nothing, client = default_client()) -> ExecuteJobRef
+    start_execute_job(
+        programs, n_shots, backend_config;
+        name, project = nothing, description = "", properties = nothing,
+        valid_check = true, language = "AUTO",
+        wasm_module = nothing, wasm_module_id = nothing,
+        gpu_decoder_config = nothing, gpu_decoder_config_id = nothing,
+        user_group = nothing, target_region = nothing,
+        max_cost = nothing, n_qubits = nothing,
+        compiler_version = nothing, client = default_client()
+    ) -> ExecuteJobRef
 
 Submit an execute job to Quantinuum Nexus via `POST /api/jobs/v1beta3` and
 return immediately with an [`ExecuteJobRef`](@ref). `programs` may be a single
-[`HUGRRef`](@ref) or a vector of [`HUGRRef`](@ref)s.
+[`HUGRRef`](@ref) / [`CircuitRef`](@ref) or a vector of them.
 """
 function start_execute_job(
             programs, n_shots, backend_config::AbstractBackendConfig;
@@ -51,7 +81,9 @@ function start_execute_job(
             properties::Union{AbstractDict,Nothing}         = nothing,
             valid_check::Bool                               = true,
             language::AbstractString                        = "AUTO",
+            wasm_module::Union{WasmModuleRef,Nothing}       = nothing,
             wasm_module_id::Union{UUID,AbstractString,Nothing} = nothing,
+            gpu_decoder_config::Union{GPUDecoderConfigRef,Nothing} = nothing,
             gpu_decoder_config_id::Union{UUID,AbstractString,Nothing} = nothing,
             user_group::Union{AbstractString,Nothing}       = nothing,
             target_region::Union{AbstractString,Symbol,Nothing} = nothing,
@@ -61,16 +93,31 @@ function start_execute_job(
             client::NexusClient = default_client()
         )::ExecuteJobRef
     proj = _resolve_project(project)
+    eff_backend = _apply_batch_context(backend_config)
     prog_list = programs isa AbstractVector ? collect(programs) : [programs]
     n = length(prog_list)
     n > 0 || throw(ArgumentError("`programs` must be non-empty."))
 
     eff_nq = n_qubits === nothing ?
-        _default_n_qubits(backend_config) : n_qubits
+        _default_n_qubits(eff_backend) : n_qubits
     eff_cost = max_cost === nothing ?
-        _default_max_cost(backend_config) : max_cost
+        _default_max_cost(eff_backend) : max_cost
     eff_ug = user_group === nothing ?
-        _default_user_group(backend_config) : String(user_group)
+        _default_user_group(eff_backend) : String(user_group)
+    eff_wasm_id = if wasm_module !== nothing
+        string(wasm_module.id)
+    elseif wasm_module_id !== nothing
+        string(wasm_module_id)
+    else
+        nothing
+    end
+    eff_gpu_id = if gpu_decoder_config !== nothing
+        string(gpu_decoder_config.id)
+    elseif gpu_decoder_config_id !== nothing
+        string(gpu_decoder_config_id)
+    else
+        nothing
+    end
     shots_vec = _normalize_vec(n_shots, n, "n_shots"; allow_nothing = true)
     cost_vec  = _normalize_vec(eff_cost, n, "max_cost"; allow_nothing = true)
     nq_vec    = _normalize_vec(eff_nq, n, "n_qubits"; allow_nothing = true)
@@ -78,7 +125,7 @@ function start_execute_job(
     items = Dict{String,Any}[]
     for i in 1:n
         p = prog_list[i]
-        pid = p isa HUGRRef ? string(p.id) : string(p)
+        pid = (p isa HUGRRef || p isa CircuitRef) ? string(p.id) : string(p)
         item = Dict{String,Any}(
             "program_id" => pid,
             "n_shots"    => shots_vec[i]
@@ -99,15 +146,13 @@ function start_execute_job(
         "job_type"    => "execute",
         "definition"  => Dict{String,Any}(
             "job_definition_type"   => "execute_job_definition",
-            "backend_config"        => to_dict(backend_config),
+            "backend_config"        => to_dict(eff_backend),
             "user_group"            => eff_ug,
             "target_region"         => _resolve_region(target_region),
             "valid_check"           => valid_check,
             "language"              => String(language),
-            "wasm_module_id"        => wasm_module_id === nothing ? nothing :
-                string(wasm_module_id),
-            "gpu_decoder_config_id" => gpu_decoder_config_id === nothing ?
-                nothing : string(gpu_decoder_config_id),
+            "wasm_module_id"        => eff_wasm_id,
+            "gpu_decoder_config_id" => eff_gpu_id,
             "compiler_version"      => compiler_version === nothing ? nothing :
                 String(compiler_version),
             "items"                 => items
@@ -141,7 +186,12 @@ function start_execute_job(
 end
 
 """
-    list_jobs(; project = nothing, name_like = nothing, name_exact = nothing, status = nothing, job_type = nothing, sort = ["-timestamps.created"], page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{Union{ExecuteJobRef,CompileJobRef}}
+    list_jobs(;
+        project = nothing, name_like = nothing, name_exact = nothing,
+        properties = nothing, status = nothing, job_type = nothing,
+        sort = ["-timestamps.created"], page_number = nothing, page_size = 50,
+        all_pages = true, scope = nothing, client = default_client()
+    ) -> Vector{Union{ExecuteJobRef,CompileJobRef}}
 
 List Nexus jobs matching the given filters (`GET /api/jobs/v1beta3`). Defaults
 to newest-first ordering (`sort = ["-timestamps.created"]`).
@@ -150,6 +200,7 @@ function list_jobs(;
             project::Union{ProjectRef,Nothing} = nothing,
             name_like::Union{AbstractString,Nothing} = nothing,
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            properties::Union{AbstractDict,Nothing} = nothing,
             status::Union{AbstractVector{JobStatusEnum},Nothing} = nothing,
             job_type::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
             sort::Union{AbstractVector{<:AbstractString},Nothing} = [
@@ -183,6 +234,15 @@ function list_jobs(;
         if name_exact !== nothing
             push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
         end
+        if properties !== nothing && !isempty(properties)
+            push!(
+                params,
+                "filter[properties]" => [
+                    _format_property_filter(String(k), v)
+                    for (k, v) in properties
+                ]
+            )
+        end
         if status !== nothing
             push!(
                 params,
@@ -215,7 +275,10 @@ function list_jobs(;
 end
 
 """
-    get_job(; id = nothing, name = nothing, name_like = nothing, project = nothing, scope = nothing, client = default_client())
+    get_job(;
+        id = nothing, name = nothing, name_like = nothing, project = nothing,
+        scope = nothing, client = default_client()
+    )
 
 Fetch a single job reference by UUID `id` or unique filter match.
 """
@@ -230,7 +293,8 @@ function get_job(;
     sc = _resolve_scope(scope)
     if id !== nothing
         resp = request_json(
-            client, "GET", "/api/jobs/v1beta3/$id"; query = Dict("scope" => sc)
+            client, "GET", "/api/jobs/v1beta3/$(_esc_seg(id))";
+            query = Dict("scope" => sc)
         )
         _handle_fetch_errors(resp)
         parsed = _json_body(resp)
@@ -268,7 +332,8 @@ function job_status(
         )::JobStatus
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "GET", "/api/jobs/v1beta3/$(job.id)/attributes/status";
+        client, "GET",
+        "/api/jobs/v1beta3/$(_esc_seg(job.id))/attributes/status";
         query = Dict("scope" => sc)
     )
     if resp.status != 200
@@ -278,7 +343,13 @@ function job_status(
 end
 
 """
-    wait_for(job; wait_for_status = COMPLETED, timeout = nothing, initial_interval = 1.0, backoff_factor = 1.5, max_interval_queued = 30.0, max_interval_running = 10.0, sleep_fn = sleep, scope = nothing, client = default_client()) -> JobStatus
+    wait_for(
+        job;
+        wait_for_status = COMPLETED, timeout = nothing,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, scope = nothing, client = default_client()
+    ) -> JobStatus
 
 Poll `job` with exponential backoff until it reaches `wait_for_status` or a
 terminal state. Throws [`JobError`](@ref) on unexpected terminal failure states
@@ -349,7 +420,7 @@ function cancel_job(
         )
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "POST", "/api/jobs/v1beta3/$(job.id)/rpc/cancel";
+        client, "POST", "/api/jobs/v1beta3/$(_esc_seg(job.id))/rpc/cancel";
         query = Dict("scope" => sc), body = Dict{String,Any}()
     )
     if resp.status != 202
@@ -359,7 +430,11 @@ function cancel_job(
 end
 
 """
-    retry_job(job; retry_status = nothing, remote_retry_strategy = "FULL_RESTART", user_group = nothing, client = default_client())
+    retry_job(
+        job;
+        retry_status = nothing, remote_retry_strategy = "FULL_RESTART",
+        user_group = nothing, client = default_client()
+    )
 
 Retry `job` via `POST /api/jobs/v1beta3/{id}/rpc/retry`.
 """
@@ -380,7 +455,8 @@ function retry_job(
         body["retry_status"] = [string(s) for s in retry_status]
     end
     resp = request_json(
-        client, "POST", "/api/jobs/v1beta3/$(job.id)/rpc/retry"; body = body
+        client, "POST", "/api/jobs/v1beta3/$(_esc_seg(job.id))/rpc/retry";
+        body = body
     )
     if resp.status != 202
         throw(ResourceUpdateFailed(_body_text(resp), resp.status))
@@ -400,7 +476,7 @@ function delete_job(
         )
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "DELETE", "/api/jobs/v1beta3/$(job.id)";
+        client, "DELETE", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
         query = Dict("scope" => sc)
     )
     if resp.status != 204
@@ -410,9 +486,17 @@ function delete_job(
 end
 
 """
-    job_results(job::ExecuteJobRef; allow_incomplete = false, scope = nothing, client = default_client()) -> Vector{Union{ExecutionResultRef,IncompleteJobItemRef}}
+    job_results(
+        job::ExecuteJobRef;
+        allow_incomplete = false, scope = nothing, client = default_client()
+    ) -> Vector{Union{ExecutionResultRef,IncompleteJobItemRef}}
+    job_results(
+        job::CompileJobRef;
+        allow_incomplete = false, scope = nothing, client = default_client()
+    ) -> Vector{Union{CompilationResultRef,IncompleteJobItemRef}}
 
-Retrieve item result references for an [`ExecuteJobRef`](@ref).
+Retrieve item result references for an [`ExecuteJobRef`](@ref) or
+[`CompileJobRef`](@ref).
 """
 function job_results(
             job::ExecuteJobRef;
@@ -422,7 +506,7 @@ function job_results(
         )
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "GET", "/api/jobs/v1beta3/$(job.id)";
+        client, "GET", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
         query = Dict("scope" => sc)
     )
     _handle_fetch_errors(resp)
@@ -486,6 +570,77 @@ function job_results(
     return out
 end
 
+function job_results(
+            job::CompileJobRef;
+            allow_incomplete::Bool = false,
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )
+    sc = _resolve_scope(scope)
+    resp = request_json(
+        client, "GET", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
+        query = Dict("scope" => sc)
+    )
+    _handle_fetch_errors(resp)
+    parsed = _json_body(resp)
+    data = parsed["data"]
+    attrs = data["attributes"]
+    st_str = String(attrs["status"]["status"])
+    if st_str != "COMPLETED" && !allow_incomplete
+        throw(ResourceFetchFailed("Job status: $st_str"))
+    end
+
+    prog_types = Dict{String,String}()
+    rels = get(data, "relationships", nothing)
+    if rels isa AbstractDict && haskey(rels, "programs")
+        for p in get(rels["programs"], "data", Any[])
+            prog_types[String(p["id"])] = String(p["type"])
+        end
+    end
+
+    out = Union{CompilationResultRef,IncompleteJobItemRef}[]
+    for item in attrs["definition"]["items"]
+        ist = _parse_job_status(item["status"])
+        ext_id = get(item, "external_handle", nothing)
+        int_id = get(item, "item_id", nothing)
+        pid_raw = get(item, "program_id", nothing)
+        rid_raw = get(item, "result_id", nothing)
+        cid_raw = get(
+            item, "compiled_circuit_id", get(item, "compilation_id", nothing)
+        )
+        if String(item["status"]["status"]) in _RESULT_READY_STATUS &&
+           rid_raw !== nothing
+            pid = pid_raw === nothing ? nothing : UUID(String(pid_raw))
+            cid = cid_raw === nothing ? nothing : UUID(String(cid_raw))
+            push!(
+                out,
+                CompilationResultRef(
+                    UUID(String(rid_raw)), pid, cid,
+                    job.annotations, job.project, ist
+                )
+            )
+        elseif allow_incomplete
+            ptype = pid_raw === nothing ? nothing :
+                get(prog_types, String(pid_raw), nothing)
+            push!(
+                out,
+                IncompleteJobItemRef(
+                    ext_id === nothing ? nothing : String(ext_id),
+                    int_id === nothing ? nothing : Int(int_id),
+                    job.annotations,
+                    job.project,
+                    ptype,
+                    pid_raw === nothing ? nothing : String(pid_raw),
+                    ist.status,
+                    ist.message,
+                    ist
+                )
+            )
+        end
+    end
+    return out
+end
+
 """
     job_cost(job; scope = nothing, client = default_client()) -> Float64
 
@@ -498,7 +653,7 @@ function job_cost(
         )::Float64
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "GET", "/api/jobs/v1beta3/$(job.id)";
+        client, "GET", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
         query = Dict("scope" => sc)
     )
     _handle_fetch_errors(resp)
@@ -520,7 +675,7 @@ function job_cost_confidence(
         )::Vector{Tuple{Float64,Float64}}
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "GET", "/api/jobs/v1beta3/$(job.id)";
+        client, "GET", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
         query = Dict("scope" => sc)
     )
     _handle_fetch_errors(resp)
@@ -544,8 +699,8 @@ function _ensure_uploaded_ref(
             description::AbstractString = "",
             properties::Union{AbstractDict,Nothing} = nothing,
             client::NexusClient = default_client()
-        )::HUGRRef
-    program isa HUGRRef && return program
+        )
+    (program isa HUGRRef || program isa CircuitRef) && return program
     return upload_hugr(
         program;
         name        = name,
@@ -556,14 +711,220 @@ function _ensure_uploaded_ref(
     )
 end
 
+function _ensure_uploaded_circuit_ref(
+            circuit, name::AbstractString, proj::ProjectRef;
+            description::AbstractString = "",
+            properties::Union{AbstractDict,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )::CircuitRef
+    circuit isa CircuitRef && return circuit
+    return upload_circuit(
+        circuit;
+        name        = name,
+        project     = proj,
+        description = isempty(description) ? nothing : description,
+        properties  = properties,
+        client      = client
+    )
+end
+
 """
-    execute(programs, n_shots, backend_config; name, project = nothing, timeout = nothing, allow_incomplete = false, version = RESULT_DEFAULT, description = "", properties = nothing, valid_check = true, language = "AUTO", max_cost = nothing, n_qubits = nothing, target_region = nothing, user_group = nothing, poll_kwargs..., client = default_client())
+    start_compile_job(
+        programs, backend_config;
+        name, optimisation_level = 2, skip_intermediate_circuits = true,
+        project = nothing, description = "", properties = nothing,
+        user_group = nothing, target_region = nothing,
+        client = default_client()
+    ) -> CompileJobRef
+
+Submit a TKET compilation job to Quantinuum Nexus via `POST /api/jobs/v1beta3`
+and return immediately with a [`CompileJobRef`](@ref).
+"""
+function start_compile_job(
+            programs, backend_config::AbstractBackendConfig;
+            name::AbstractString,
+            optimisation_level::Int                         = 2,
+            skip_intermediate_circuits::Bool                = true,
+            project::Union{ProjectRef,Nothing}              = nothing,
+            description::AbstractString                     = "",
+            properties::Union{AbstractDict,Nothing}         = nothing,
+            user_group::Union{AbstractString,Nothing}       = nothing,
+            target_region::Union{AbstractString,Symbol,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )::CompileJobRef
+    optimisation_level in (0, 1, 2, 3) || throw(ArgumentError(
+        "optimisation_level must be 0, 1, 2, or 3; got $optimisation_level."
+    ))
+    proj = _resolve_project(project)
+    eff_backend = _apply_batch_context(backend_config)
+    prog_list = programs isa AbstractVector ? collect(programs) : [programs]
+    n = length(prog_list)
+    n > 0 || throw(ArgumentError("`programs` must be non-empty."))
+
+    eff_ug = user_group === nothing ?
+        _default_user_group(eff_backend) : String(user_group)
+
+    items = Dict{String,Any}[]
+    for p in prog_list
+        pid = (p isa CircuitRef || p isa HUGRRef) ? string(p.id) : string(p)
+        push!(items, Dict{String,Any}("program_id" => pid))
+    end
+
+    attrs = Dict{String,Any}(
+        "name"        => String(name),
+        "description" => String(description),
+        "properties"  => _merge_properties(properties),
+        "job_type"    => "compile",
+        "definition"  => Dict{String,Any}(
+            "job_definition_type"        => "compile_job_definition",
+            "backend_config"             => to_dict(eff_backend),
+            "optimisation_level"         => optimisation_level,
+            "skip_intermediate_circuits" => skip_intermediate_circuits,
+            "user_group"                 => eff_ug,
+            "target_region"              => _resolve_region(target_region),
+            "items"                      => items
+        )
+    )
+    payload = Dict(
+        "data" => Dict(
+            "type"          => "job",
+            "attributes"    => attrs,
+            "relationships" => Dict(
+                "project" => Dict(
+                    "data" => Dict(
+                        "id"   => string(proj.id),
+                        "type" => "project"
+                    )
+                )
+            )
+        )
+    )
+    resp = request_json(client, "POST", "/api/jobs/v1beta3"; body = payload)
+    if resp.status != 202
+        throw(ResourceCreateFailed(_body_text(resp), resp.status))
+    end
+    parsed = _json_body(resp)
+    return _parse_job_ref(
+        parsed["data"], get(parsed, "included", nothing);
+        fallback_project = proj
+    )::CompileJobRef
+end
+
+"""
+    compile_circuit(
+        programs, backend_config;
+        name, optimisation_level = 2, skip_intermediate_circuits = true,
+        project = nothing, timeout = nothing, description = "",
+        properties = nothing, user_group = nothing, target_region = nothing,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, scope = nothing, client = default_client()
+    )
+
+Upload any local TKET circuit(s) (dict, JSON string, or file path), submit a
+compile job, wait for completion, and return the compiled [`CircuitRef`](@ref)
+(or `Vector{CircuitRef}` for a batch input).
+"""
+function compile_circuit(
+            programs, backend_config::AbstractBackendConfig;
+            name::AbstractString,
+            optimisation_level::Int                 = 2,
+            skip_intermediate_circuits::Bool        = true,
+            project::Union{ProjectRef,Nothing}      = nothing,
+            timeout::Union{Real,Nothing}            = nothing,
+            description::AbstractString             = "",
+            properties::Union{AbstractDict,Nothing} = nothing,
+            user_group::Union{AbstractString,Nothing} = nothing,
+            target_region::Union{AbstractString,Symbol,Nothing} = nothing,
+            initial_interval::Real                  = 1.0,
+            backoff_factor::Real                    = 1.5,
+            max_interval_queued::Real               = 30.0,
+            max_interval_running::Real              = 10.0,
+            sleep_fn                                = sleep,
+            scope::Union{AbstractString,Nothing}    = nothing,
+            client::NexusClient = default_client()
+        )
+    proj = _resolve_project(project)
+    is_batch = programs isa AbstractVector
+    raw_list = is_batch ? collect(programs) : [programs]
+    refs = CircuitRef[
+        _ensure_uploaded_circuit_ref(
+            raw_list[i],
+            is_batch ? "$(name)_$i" : String(name),
+            proj;
+            description = description,
+            properties  = properties,
+            client      = client
+        )
+        for i in eachindex(raw_list)
+    ]
+    job = start_compile_job(
+        refs, backend_config;
+        name                       = name,
+        optimisation_level         = optimisation_level,
+        skip_intermediate_circuits = skip_intermediate_circuits,
+        project                    = proj,
+        description                = description,
+        properties                 = properties,
+        user_group                 = user_group,
+        target_region              = target_region,
+        client                     = client
+    )
+    wait_for(
+        job;
+        timeout              = timeout,
+        initial_interval     = initial_interval,
+        backoff_factor       = backoff_factor,
+        max_interval_queued  = max_interval_queued,
+        max_interval_running = max_interval_running,
+        sleep_fn             = sleep_fn,
+        scope                = scope,
+        client               = client
+    )
+    res_refs = job_results(job; allow_incomplete = false, scope = scope, client = client)
+    compiled = CircuitRef[]
+    for r in res_refs
+        if r isa CompilationResultRef
+            cid = something(r.compiled_circuit_id, r.id)
+            push!(
+                compiled,
+                get_circuit(
+                    ; id = cid, project = proj, scope = scope, client = client
+                )
+            )
+        else
+            throw(ResourceFetchFailed(
+                "Compile job item $(r.job_item_integer_id) is incomplete " *
+                "(status: $(r.last_status))."
+            ))
+        end
+    end
+    return is_batch ? compiled : compiled[1]
+end
+
+"""
+    execute(
+        programs, n_shots, backend_config;
+        name, project = nothing, timeout = nothing, allow_incomplete = false,
+        version = RESULT_DEFAULT, description = "", properties = nothing,
+        valid_check = true, language = "AUTO",
+        wasm_module = nothing, wasm_module_id = nothing,
+        gpu_decoder_config = nothing, gpu_decoder_config_id = nothing,
+        compiler_version = nothing, max_cost = nothing, n_qubits = nothing,
+        target_region = nothing, user_group = nothing,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, scope = nothing, client = default_client()
+    )
 
 Upload any local HUGR program(s) (bytes, `.hugr` path, or `Guppy.HUGRPackage`),
 submit an execution job, wait for completion, and download the resulting
 [`QsysResult`](@ref) (or `Vector{QsysResult}` when `programs` is a vector).
+When `allow_incomplete = true`, incomplete items are returned as
+[`IncompleteJobItemRef`](@ref) instead of raising an error.
 
-When `Guppy.jl` is loaded, `QNexusGuppyExt` also adds `execute(gf::GuppyFunction, args...; n_shots, backend_config, ...)`.
+When `Guppy.jl` is loaded, `QNexusGuppyExt` also adds
+`execute(gf::GuppyFunction, args...; n_shots, backend_config, ...)`.
 """
 function execute(
             programs, n_shots, backend_config::AbstractBackendConfig;
@@ -576,6 +937,11 @@ function execute(
             properties::Union{AbstractDict,Nothing} = nothing,
             valid_check::Bool                       = true,
             language::AbstractString                = "AUTO",
+            wasm_module::Union{WasmModuleRef,Nothing} = nothing,
+            wasm_module_id::Union{UUID,AbstractString,Nothing} = nothing,
+            gpu_decoder_config::Union{GPUDecoderConfigRef,Nothing} = nothing,
+            gpu_decoder_config_id::Union{UUID,AbstractString,Nothing} = nothing,
+            compiler_version::Union{AbstractString,Nothing} = nothing,
             max_cost                                = nothing,
             n_qubits                                = nothing,
             target_region::Union{AbstractString,Symbol,Nothing} = nothing,
@@ -592,7 +958,7 @@ function execute(
     is_batch = programs isa AbstractVector &&
         !(programs isa AbstractVector{UInt8})
     raw_list = is_batch ? collect(programs) : [programs]
-    refs = HUGRRef[
+    refs = Any[
         _ensure_uploaded_ref(
             raw_list[i],
             is_batch ? "$(name)_$i" : String(name),
@@ -606,17 +972,22 @@ function execute(
 
     job = start_execute_job(
         refs, n_shots, backend_config;
-        name          = name,
-        project       = proj,
-        description   = description,
-        properties    = properties,
-        valid_check   = valid_check,
-        language      = language,
-        max_cost      = max_cost,
-        n_qubits      = n_qubits,
-        target_region = target_region,
-        user_group    = user_group,
-        client        = client
+        name                  = name,
+        project               = proj,
+        description           = description,
+        properties            = properties,
+        valid_check           = valid_check,
+        language              = language,
+        wasm_module           = wasm_module,
+        wasm_module_id        = wasm_module_id,
+        gpu_decoder_config    = gpu_decoder_config,
+        gpu_decoder_config_id = gpu_decoder_config_id,
+        compiler_version      = compiler_version,
+        max_cost              = max_cost,
+        n_qubits              = n_qubits,
+        target_region         = target_region,
+        user_group            = user_group,
+        client                = client
     )
     wait_for(
         job;
@@ -635,7 +1006,8 @@ function execute(
         scope            = scope,
         client           = client
     )
-    downloaded = QsysResult[]
+    downloaded = allow_incomplete ?
+        Union{QsysResult,IncompleteJobItemRef}[] : QsysResult[]
     for r in res_refs
         if r isa ExecutionResultRef
             push!(
@@ -644,6 +1016,8 @@ function execute(
                     r; version = version, scope = scope, client = client
                 )
             )
+        elseif allow_incomplete
+            push!(downloaded, r)
         else
             throw(ResourceFetchFailed(
                 "Job item $(r.job_item_integer_id) is incomplete " *
@@ -652,4 +1026,106 @@ function execute(
         end
     end
     return is_batch ? downloaded : downloaded[1]
+end
+
+"""
+    execute_async(programs, n_shots, backend_config; kwargs...) -> Task
+
+Snapshot the calling task's active client and `NexusContext` (project,
+properties, scope, region, and batch session) and run [`execute`](@ref) in an
+asynchronous Julia `Task`.
+"""
+function execute_async(
+            programs, n_shots, backend_config::AbstractBackendConfig;
+            kwargs...
+        )::Task
+    snap_client = default_client()
+    snap_ctx    = _copy_context(_current_context())
+    return @async begin
+        with_client(snap_client) do
+            _run_with_context(snap_ctx) do
+                return execute(programs, n_shots, backend_config; kwargs...)
+            end
+        end
+    end
+end
+
+"""
+    stream_results(
+        job::ExecuteJobRef;
+        version = RESULT_DEFAULT, timeout = nothing,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, scope = nothing, client = default_client()
+    ) -> Channel{Tuple{Int,QsysResult}}
+
+Poll a multi-item [`ExecuteJobRef`](@ref) and yield `(item_index, QsysResult)`
+pairs over a `Channel` as each item becomes ready. Closes cleanly when the job
+reaches `COMPLETED`, or fails the channel with [`JobError`](@ref) /
+[`JobTimeoutError`](@ref) on terminal failure or timeout.
+"""
+function stream_results(
+            job::ExecuteJobRef;
+            version::Int                         = RESULT_DEFAULT,
+            timeout::Union{Real,Nothing}         = nothing,
+            initial_interval::Real               = 1.0,
+            backoff_factor::Real                 = 1.5,
+            max_interval_queued::Real            = 30.0,
+            max_interval_running::Real           = 10.0,
+            sleep_fn                             = sleep,
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )::Channel{Tuple{Int,QsysResult}}
+    eff_timeout = timeout === nothing ?
+        client.config.default_job_timeout : Float64(timeout)
+    return Channel{Tuple{Int,QsysResult}}() do ch
+        t0 = time()
+        interval = Float64(initial_interval)
+        emitted = Set{Int}()
+        while true
+            st = job_status(job; scope = scope, client = client)
+            refs = job_results(
+                job; allow_incomplete = true, scope = scope, client = client
+            )
+            for (idx, r) in enumerate(refs)
+                if r isa ExecutionResultRef && !(idx in emitted)
+                    res = download_result(
+                        r; version = version, scope = scope, client = client
+                    )
+                    put!(ch, (idx, res))
+                    push!(emitted, idx)
+                end
+            end
+
+            if !(st.status in WAITING_STATUS)
+                if st.status in _TERMINAL_ERROR_STATUS
+                    detail = st.error_detail === nothing ?
+                        st.message : st.error_detail
+                    throw(JobError(
+                        "Job $(job.id) finished with status $(st.status): " *
+                        "$detail",
+                        st
+                    ))
+                end
+                break
+            end
+
+            if eff_timeout !== nothing && (time() - t0) >= eff_timeout
+                throw(JobTimeoutError(
+                    "Timed out streaming job $(job.id) after " *
+                    "$(eff_timeout)s (last status: $(st.status))."
+                ))
+            end
+
+            max_iv = st.status == QUEUED ?
+                Float64(max_interval_queued) : Float64(max_interval_running)
+            wait_s = min(interval, max_iv)
+            if eff_timeout !== nothing
+                remaining = eff_timeout - (time() - t0)
+                wait_s = min(wait_s, max(0.0, remaining))
+            end
+            sleep_fn(wait_s)
+            interval = min(interval * Float64(backoff_factor), max_iv)
+        end
+    end
 end

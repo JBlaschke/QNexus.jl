@@ -53,21 +53,49 @@ function _header_value(
     return nothing
 end
 
+const _RETRYABLE_STATUSES = Set{Int}([429, 502, 503, 504])
+const _IDEMPOTENT_METHODS = Set{String}([
+    "GET", "HEAD", "OPTIONS", "PUT", "DELETE"
+])
+
+_esc_seg(x) = URIs.escapeuri(string(x))
+
+const _USE_HTTP_V2_TIMEOUTS = pkgversion(HTTP) >= v"2"
+
 """
-    default_http_transport(method, url, headers, body; verify_ssl = true) -> RawResponse
+    default_http_transport(
+        method, url, headers, body;
+        verify_ssl = true, connect_timeout = 30.0, read_timeout = 60.0
+    ) -> RawResponse
 
 Execute an HTTP request via `HTTP.jl` without throwing on non-2xx statuses.
 """
 function default_http_transport(
             method::AbstractString, url::AbstractString,
             headers::Vector{Pair{String,String}}, body::Vector{UInt8};
-            verify_ssl::Bool = true
+            verify_ssl::Bool      = true,
+            connect_timeout::Real = 30.0,
+            read_timeout::Real    = 60.0
         )::RawResponse
-    resp = HTTP.request(
-        method, url, headers, body;
-        status_exception         = false,
-        require_ssl_verification = verify_ssl
-    )
+    ct = Int(ceil(connect_timeout))
+    rt = Int(ceil(read_timeout))
+    resp = if _USE_HTTP_V2_TIMEOUTS
+        HTTP.request(
+            method, url, headers, body;
+            status_exception         = false,
+            require_ssl_verification = verify_ssl,
+            connect_timeout          = ct,
+            read_idle_timeout        = rt
+        )
+    else
+        HTTP.request(
+            method, url, headers, body;
+            status_exception         = false,
+            require_ssl_verification = verify_ssl,
+            connect_timeout          = ct,
+            readtimeout              = rt
+        )
+    end
     hdrs = Pair{String,String}[String(k) => String(v) for (k, v) in resp.headers]
     return RawResponse(Int(resp.status), hdrs, Vector{UInt8}(resp.body))
 end
@@ -77,10 +105,13 @@ end
 # ---------------------------------------------------------------------------
 
 function _token_dir(cfg::NexusConfig, token_type::AbstractString)
-    if token_type == "access_token" && _is_managed_token_env()
-        return joinpath(homedir(), cfg.managed_token_path)
+    raw = if token_type == "access_token" && _is_managed_token_env()
+        cfg.managed_token_path
+    else
+        cfg.token_path
     end
-    return joinpath(homedir(), cfg.token_path)
+    expanded = expanduser(raw)
+    return isabspath(expanded) ? expanded : joinpath(homedir(), expanded)
 end
 
 function _read_token(cfg::NexusConfig, token_type::AbstractString)
@@ -105,6 +136,13 @@ function _write_token(
     end
     dir = _token_dir(cfg, token_type)
     mkpath(dir)
+    if !Sys.iswindows()
+        try
+            chmod(dir, 0o700)
+        catch
+            # Ignore chmod failures on filesystems that disallow mode changes
+        end
+    end
     path = joinpath(dir, _TOKEN_FILES[token_type])
     payload = if token_type == "access_token"
         Dict("data" => Dict("access_token" => String(token)))
@@ -116,7 +154,19 @@ function _write_token(
             )
         )
     end
-    write(path, JSON.json(payload))
+    tmp_path, io = mktemp(dir)
+    try
+        write(io, JSON.json(payload))
+        close(io)
+        if !Sys.iswindows()
+            chmod(tmp_path, 0o600)
+        end
+        mv(tmp_path, path; force = true)
+    catch
+        isopen(io) && close(io)
+        isfile(tmp_path) && rm(tmp_path; force = true)
+        rethrow()
+    end
     return
 end
 
@@ -135,7 +185,10 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    NexusClient(; config = NexusConfig(), access_token = nothing, refresh_token = nothing, transport = nothing, load_tokens = true)
+    NexusClient(;
+        config = NexusConfig(), access_token = nothing, refresh_token = nothing,
+        transport = nothing, load_tokens = true, in_memory_tokens = false
+    )
 
 HTTP client holding a [`NexusConfig`](@ref), session cookies (`myqos_id` and
 `myqos_oat`), a thread-safe refresh lock, and a pluggable `transport` callable
@@ -147,18 +200,23 @@ mutable struct NexusClient
     refresh_token::Union{String,Nothing}
     transport::Any
     lock::ReentrantLock
+    in_memory_tokens::Bool
 end
+
+_should_persist_tokens(client::NexusClient)::Bool =
+    client.config.store_tokens && !client.in_memory_tokens
 
 function NexusClient(;
             config::NexusConfig = NexusConfig(),
             access_token::Union{AbstractString,Nothing}  = nothing,
             refresh_token::Union{AbstractString,Nothing} = nothing,
-            transport   = nothing,
-            load_tokens::Bool = true
+            transport             = nothing,
+            load_tokens::Bool     = true,
+            in_memory_tokens::Bool = false
         )
     acc = access_token === nothing ? nothing : String(access_token)
     ref = refresh_token === nothing ? nothing : String(refresh_token)
-    if load_tokens
+    if load_tokens && !in_memory_tokens
         if acc === nothing
             acc = _read_token(config, "access_token")
         end
@@ -170,10 +228,13 @@ function NexusClient(;
         transport
     else
         (m, u, h, b) -> default_http_transport(
-            m, u, h, b; verify_ssl = config.verify_ssl
+            m, u, h, b;
+            verify_ssl      = config.verify_ssl,
+            connect_timeout = config.connect_timeout,
+            read_timeout    = config.read_timeout
         )
     end
-    return NexusClient(config, acc, ref, tr, ReentrantLock())
+    return NexusClient(config, acc, ref, tr, ReentrantLock(), in_memory_tokens)
 end
 
 const _DEFAULT_CLIENT = Ref{Union{NexusClient,Nothing}}(nothing)
@@ -271,10 +332,83 @@ function _check_sunset(path::AbstractString, resp::RawResponse)
     end
 end
 
-function _refresh_access_token!(client::NexusClient)
+function _build_transient_error_types()
+    types = Type[EOFError, Base.IOError]
+    for sym in (:ConnectError, :TimeoutError, :RequestError)
+        if isdefined(HTTP, sym)
+            t = getfield(HTTP, sym)
+            t isa Type && !(t in types) && push!(types, t)
+        elseif isdefined(HTTP.Exceptions, sym)
+            t = getfield(HTTP.Exceptions, sym)
+            t isa Type && !(t in types) && push!(types, t)
+        end
+    end
+    return Tuple(types)
+end
+
+const _TRANSIENT_ERROR_TYPES = _build_transient_error_types()
+
+function _is_transient_error(err)::Bool
+    return any(T -> err isa T, _TRANSIENT_ERROR_TYPES)
+end
+
+function _retry_delay(
+            resp::Union{RawResponse,Nothing}, attempt::Int, base_backoff::Float64
+        )::Float64
+    if resp !== nothing
+        ra = _header_value(resp.headers, "retry-after")
+        if ra !== nothing
+            parsed = tryparse(Float64, strip(ra))
+            if parsed !== nothing && parsed > 0
+                return min(parsed, 60.0)
+            end
+        end
+    end
+    return base_backoff * (2.0^(attempt - 1)) * (0.75 + 0.5 * rand())
+end
+
+function _execute_with_retry(
+            client::NexusClient, method::AbstractString, url::AbstractString,
+            headers::Vector{Pair{String,String}}, payload::Vector{UInt8};
+            allow_retry::Bool, retry_sleep_fn
+        )::RawResponse
+    max_attempts = allow_retry ? client.config.max_retries + 1 : 1
+    for attempt in 1:max_attempts
+        resp = try
+            client.transport(method, url, headers, payload)
+        catch err
+            if attempt < max_attempts && _is_transient_error(err)
+                retry_sleep_fn(_retry_delay(
+                    nothing, attempt, client.config.retry_backoff
+                ))
+                continue
+            end
+            rethrow()
+        end
+        if attempt < max_attempts && resp.status in _RETRYABLE_STATUSES
+            retry_sleep_fn(_retry_delay(
+                resp, attempt, client.config.retry_backoff
+            ))
+            continue
+        end
+        return resp
+    end
+    error("unreachable retry loop termination")
+end
+
+function _refresh_access_token!(
+            client::NexusClient,
+            failed_access_token::Union{String,Nothing} = nothing
+        )
     lock(client.lock) do
+        if failed_access_token !== nothing &&
+           client.access_token !== nothing &&
+           client.access_token != failed_access_token
+            return client.access_token
+        end
         if client.refresh_token === nothing || isempty(client.refresh_token)
-            tok = _read_token(client.config, "refresh_token")
+            tok = client.in_memory_tokens ? nothing :
+                _read_token(client.config, "refresh_token")
             if tok === nothing || isempty(tok)
                 throw(AuthenticationError(
                     "Not authenticated. Call `login()`, " *
@@ -302,13 +436,14 @@ function _refresh_access_token!(client::NexusClient)
         end
         new_id  = _extract_cookie(resp.headers, "myqos_id")
         new_oat = _extract_cookie(resp.headers, "myqos_oat")
+        persist = _should_persist_tokens(client)
         if new_oat !== nothing && !isempty(new_oat)
             client.refresh_token = new_oat
-            _write_token(client.config, "refresh_token", new_oat)
+            persist && _write_token(client.config, "refresh_token", new_oat)
         end
         if new_id !== nothing && !isempty(new_id)
             client.access_token = new_id
-            _write_token(client.config, "access_token", new_id)
+            persist && _write_token(client.config, "access_token", new_id)
         end
         return client.access_token
     end
@@ -326,11 +461,18 @@ function _handle_fetch_errors(resp::RawResponse)
 end
 
 """
-    request_json(client, method, path; query = nothing, body = nothing, form = nothing, auth = true, extra_headers = Pair{String,String}[]) -> RawResponse
+    request_json(
+        client, method, path;
+        query = nothing, body = nothing, form = nothing, auth = true,
+        extra_headers = Pair{String,String}[], retry = nothing,
+        retry_sleep_fn = sleep
+    ) -> RawResponse
 
 Send an HTTP request to `path` on `client`, encoding JSON or form payloads,
-attaching session cookies when `auth = true`, refreshing `myqos_id` once on
-HTTP `401`, and warning on `Sunset` headers.
+attaching session cookies when `auth = true`, retrying transient HTTP/network
+errors on idempotent requests (or when `retry = true`), refreshing `myqos_id`
+once on HTTP `401` (deduplicated across concurrent tasks), and warning on
+`Sunset` headers.
 """
 function request_json(
             client::NexusClient, method::AbstractString, path::AbstractString;
@@ -338,7 +480,9 @@ function request_json(
             body  = nothing,
             form::Union{AbstractDict,Nothing}         = nothing,
             auth::Bool = true,
-            extra_headers::Vector{Pair{String,String}} = Pair{String,String}[]
+            extra_headers::Vector{Pair{String,String}} = Pair{String,String}[],
+            retry::Union{Bool,Nothing} = nothing,
+            retry_sleep_fn             = sleep
         )::RawResponse
     url = _build_url(client.config, path, query)
     base_headers = Pair{String,String}["X-qnexus-version" => _CLIENT_VERSION]
@@ -363,21 +507,28 @@ function request_json(
         payload = Vector{UInt8}(codeunits(encoded))
     end
 
+    allow_retry = retry === nothing ?
+        (uppercase(String(method)) in _IDEMPOTENT_METHODS) : retry
+
     headers = copy(base_headers)
+    used_access_token = nothing
     if auth
-        cookie = lock(client.lock) do
-            _cookie_header(client; include_access = true)
+        cookie, used_access_token = lock(client.lock) do
+            (_cookie_header(client; include_access = true), client.access_token)
         end
         if !isempty(cookie)
             push!(headers, "Cookie" => cookie)
         end
     end
 
-    resp = client.transport(method, url, headers, payload)
+    resp = _execute_with_retry(
+        client, method, url, headers, payload;
+        allow_retry = allow_retry, retry_sleep_fn = retry_sleep_fn
+    )
     _check_sunset(path, resp)
 
     if auth && resp.status == 401
-        _refresh_access_token!(client)
+        _refresh_access_token!(client, used_access_token)
         retry_headers = copy(base_headers)
         cookie = lock(client.lock) do
             _cookie_header(client; include_access = true)
@@ -385,7 +536,11 @@ function request_json(
         if !isempty(cookie)
             push!(retry_headers, "Cookie" => cookie)
         end
-        resp = client.transport(method, url, retry_headers, payload)
+        resp = _execute_with_retry(
+            client, method, url, retry_headers, payload;
+            allow_retry = allow_retry, retry_sleep_fn = retry_sleep_fn
+        )
+        _check_sunset(path, resp)
     end
     return resp
 end

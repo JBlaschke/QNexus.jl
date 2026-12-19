@@ -7,7 +7,8 @@ const _PROPERTY_COLORS = [
 
 function _format_property_filter(key::AbstractString, val)
     if val isa AbstractString
-        return "($key,\"$val\")"
+        escaped = replace(String(val), "\\" => "\\\\", "\"" => "\\\"")
+        return "($key,\"$escaped\")"
     elseif val isa Bool
         return "($key,$(val ? "true" : "false"))"
     end
@@ -17,6 +18,7 @@ end
 function _project_query_params(;
             name_like::Union{AbstractString,Nothing} = nothing,
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            properties::Union{AbstractDict,Nothing} = nothing,
             is_archived::Union{Bool,Nothing} = false,
             sort::Union{AbstractVector{<:AbstractString},Nothing} = [
                 "-timestamps.created"
@@ -38,6 +40,15 @@ function _project_query_params(;
     if name_exact !== nothing
         push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
     end
+    if properties !== nothing && !isempty(properties)
+        push!(
+            params,
+            "filter[properties]" => [
+                _format_property_filter(String(k), v)
+                for (k, v) in properties
+            ]
+        )
+    end
     if is_archived !== nothing
         push!(params, "filter[archived]" => is_archived)
     end
@@ -48,7 +59,12 @@ function _project_query_params(;
 end
 
 """
-    list_projects(; name_like = nothing, name_exact = nothing, is_archived = false, sort = nothing, page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{ProjectRef}
+    list_projects(;
+        name_like = nothing, name_exact = nothing, properties = nothing,
+        is_archived = false, sort = ["-timestamps.created"],
+        page_number = nothing, page_size = 50, all_pages = true,
+        scope = nothing, client = default_client()
+    ) -> Vector{ProjectRef}
 
 List Quantinuum Nexus projects matching the given filters. When
 `page_number === nothing` and `all_pages = true`, fetches all result pages
@@ -57,6 +73,7 @@ automatically.
 function list_projects(;
             name_like::Union{AbstractString,Nothing} = nothing,
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            properties::Union{AbstractDict,Nothing} = nothing,
             is_archived::Union{Bool,Nothing} = false,
             sort::Union{AbstractVector{<:AbstractString},Nothing} = [
                 "-timestamps.created"
@@ -74,6 +91,7 @@ function list_projects(;
         params = _project_query_params(;
             name_like   = name_like,
             name_exact  = name_exact,
+            properties  = properties,
             is_archived = is_archived,
             sort        = sort,
             page_number = page,
@@ -105,7 +123,10 @@ function list_projects(;
 end
 
 """
-    get_project(; id = nothing, name = nothing, name_like = nothing, is_archived = false, scope = nothing, client = default_client()) -> ProjectRef
+    get_project(;
+        id = nothing, name = nothing, name_like = nothing,
+        is_archived = false, scope = nothing, client = default_client()
+    ) -> ProjectRef
 
 Fetch a single project by UUID `id` or unique filter match (throws
 [`ZeroMatches`](@ref) or [`MultipleMatches`](@ref) if not unique).
@@ -121,7 +142,7 @@ function get_project(;
     sc = _resolve_scope(scope)
     if id !== nothing
         resp = request_json(
-            client, "GET", "/api/projects/v1beta2/$id";
+            client, "GET", "/api/projects/v1beta2/$(_esc_seg(id))";
             query = Dict("scope" => sc)
         )
         _handle_fetch_errors(resp)
@@ -147,7 +168,10 @@ function get_project(;
 end
 
 """
-    create_project(name; description = nothing, properties = nothing, client = default_client()) -> ProjectRef
+    create_project(
+        name;
+        description = nothing, properties = nothing, client = default_client()
+    ) -> ProjectRef
 
 Create a new Quantinuum Nexus project (`POST /api/projects/v1beta2`).
 """
@@ -159,8 +183,7 @@ function create_project(
         )::ProjectRef
     attrs = Dict{String,Any}(
         "name"       => String(name),
-        "properties" => properties === nothing ?
-            Dict{String,Any}() : _to_string_dict(properties)
+        "properties" => _merge_properties(properties)
     )
     if description !== nothing
         attrs["description"] = String(description)
@@ -210,24 +233,35 @@ function get_or_create_project(
 end
 
 """
-    update_project(project::ProjectRef; name = nothing, description = nothing, archive = false, scope = nothing, client = default_client()) -> ProjectRef
+    update_project(
+        project::ProjectRef;
+        name = nothing, description = nothing, archive = nothing,
+        scope = nothing, client = default_client()
+    ) -> ProjectRef
 
 Update project metadata or archive status (`PATCH /api/projects/v1beta2/{id}`).
+Only explicitly supplied (`!== nothing`) fields are included in the request
+payload.
 """
 function update_project(
             project::ProjectRef;
             name::Union{AbstractString,Nothing}        = nothing,
             description::Union{AbstractString,Nothing} = nothing,
-            archive::Bool                              = false,
+            archive::Union{Bool,Nothing}               = nothing,
             scope::Union{AbstractString,Nothing}       = nothing,
             client::NexusClient = default_client()
         )::ProjectRef
     sc = _resolve_scope(scope)
-    attrs = Dict{String,Any}(
-        "name"        => name === nothing ? nothing : String(name),
-        "description" => description === nothing ? nothing : String(description),
-        "archived"    => archive
-    )
+    attrs = Dict{String,Any}()
+    if name !== nothing
+        attrs["name"] = String(name)
+    end
+    if description !== nothing
+        attrs["description"] = String(description)
+    end
+    if archive !== nothing
+        attrs["archived"] = archive
+    end
     payload = Dict(
         "data" => Dict(
             "type"          => "project",
@@ -236,7 +270,7 @@ function update_project(
         )
     )
     resp = request_json(
-        client, "PATCH", "/api/projects/v1beta2/$(project.id)";
+        client, "PATCH", "/api/projects/v1beta2/$(_esc_seg(project.id))";
         query = Dict("scope" => sc), body = payload
     )
     if resp.status != 200
@@ -258,7 +292,7 @@ function delete_project(
         )
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "DELETE", "/api/projects/v1beta2/$(project.id)";
+        client, "DELETE", "/api/projects/v1beta2/$(_esc_seg(project.id))";
         query = Dict("scope" => sc)
     )
     if resp.status != 204

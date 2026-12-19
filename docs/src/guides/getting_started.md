@@ -43,7 +43,12 @@ Choose the flow that fits your environment:
   calls `POST /auth/login` (and `/auth/mfa_challenge` if requested).
 
 All authenticated requests automatically refresh `myqos_id` once on HTTP `401`
-under a `ReentrantLock`.
+under a `ReentrantLock` (deduplicated across concurrent tasks), and idempotent
+requests retry transient `429`/`502`/`503`/`504` responses and socket errors
+with bounded exponential backoff (`NEXUS_MAX_RETRIES`,
+`NEXUS_RETRY_BACKOFF_SECONDS`, `NEXUS_CONNECT_TIMEOUT_SECONDS`,
+`NEXUS_READ_TIMEOUT_SECONDS`). Sessions started with
+[`login_with_token`](@ref) stay strictly in memory across token refreshes.
 
 ## Working with Projects & HUGR Programs
 
@@ -77,4 +82,5 @@ import QNexus as qnx
 qnx.auth.login()
 qnx.devices.get_all() |> qnx.df
 qnx.projects.get_all() |> qnx.df
+qnx.circuits.get_all() |> qnx.df
 ```

@@ -10,7 +10,41 @@ and metadata properties:
 - [`with_project`](@ref): override the active project inside a block without
   mutating sibling tasks.
 - [`with_properties`](@ref): attach experiment metadata (such as optimization
-  step or run ID) to every HUGR upload and job submitted inside the block.
+  step or run ID) to every created project, HUGR upload, circuit, and job
+  submitted inside the block.
+- [`with_scope`](@ref) and [`with_target_region`](@ref): override the API
+  scope or region per task; [`with_context`](@ref) updates several fields at
+  once.
+- [`with_batch`](@ref): group sequential `HeliosConfig` / `QuantinuumConfig`
+  jobs under a shared batch UUID and optional `max_batch_cost`.
+
+## Job Checkpointing, Async & Streaming
+
+For Slurm workflows whose walltime may expire while jobs sit in hardware queues:
+
+```julia
+job = start_execute_job(href, 1000, HeliosConfig(; system_name = "Helios-1E");
+    name = "qpu_step_1"
+)
+save_job_ref("scratch/step1.json", job; metadata = Dict("iter" => 1))
+
+# In a subsequent Slurm step:
+results = resume_job("scratch/step1.json")
+```
+
+For concurrent submission and incremental batch retrieval:
+
+- [`execute_async`](@ref) snapshots the caller's task-local client and context
+  and returns a `Task`.
+- [`stream_results`](@ref) yields `(item_index, QsysResult)` pairs over a
+  `Channel` as individual batch items complete.
+
+## WASM Modules & GPU Decoders
+
+Upload WebAssembly modules ([`upload_wasm`](@ref)) and GPU decoder configs
+([`upload_gpu_decoder_config`](@ref)), then pass `wasm_module` or
+`gpu_decoder_config` directly to [`start_execute_job`](@ref) or
+[`execute`](@ref).
 
 ```@example hpc_ctx
 using QNexus

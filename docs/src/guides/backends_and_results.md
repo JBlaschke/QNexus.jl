@@ -33,12 +33,27 @@ Also provided:
   [`QSystemErrorModel`](@ref), and [`SimpleRuntime`](@ref).
 - [`CustomBackendConfig`](@ref) as an escape hatch for arbitrary backend JSON.
 
+For TKET compilation workflows, use [`upload_circuit`](@ref),
+[`start_compile_job`](@ref), and [`compile_circuit`](@ref).
+
 ## Analyzing `QsysResult` Streams
 
 [`fetch_qsys_result`](@ref) and [`download_result`](@ref) automatically iterate
 over all chunks returned by `/api/qsys_results/v1beta2/partial/{id}` until
 HTTP `404`. Both `Bool` and `0`/`1` integer encodings are supported by the
 analysis helpers:
+
+- [`filter_shots`](@ref) supports post-selection and syndrome filtering.
+- [`bitstring_counts`](@ref) skips shots missing requested tags by default
+  (`skip_missing = true`).
+- [`counts`](@ref), [`z_expectation`](@ref), [`z_expectation_stderr`](@ref),
+  [`mean_result`](@ref), and [`mean_result_stderr`](@ref) accept
+  `last_only = true` for repeat-until-success programs emitting multiple values
+  per tag.
+- [`pauli_expectation`](@ref) combines weighted Pauli terms with quadrature
+  error propagation.
+- Loading `Tables.jl` activates `QNexusTablesExt`, exposing both
+  [`NexusTable`](@ref) and [`QsysResult`](@ref) as Tables.jl sources.
 
 ```@example br_res
 using QNexus

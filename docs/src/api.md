@@ -41,8 +41,18 @@ NexusConfig
 base_url
 set_active_project!
 get_active_project
+set_active_scope!
+get_active_scope
+set_target_region!
+get_target_region
+get_active_batch_id
+get_active_max_batch_cost
 with_project
 with_properties
+with_scope
+with_target_region
+with_context
+with_batch
 ```
 
 ## Client & Transport
@@ -75,6 +85,9 @@ RESULT_RAW
 Annotations
 ProjectRef
 HUGRRef
+CircuitRef
+WasmModuleRef
+GPUDecoderConfigRef
 SystemRef
 JobStatusEnum
 WAITING_STATUS
@@ -82,6 +95,7 @@ JobStatus
 ExecuteJobRef
 CompileJobRef
 ExecutionResultRef
+CompilationResultRef
 IncompleteJobItemRef
 AbstractBackendConfig
 AbstractSimulatorConfig
@@ -131,10 +145,34 @@ update_hugr
 estimate_cost
 ```
 
-## Jobs & High-Level Execution
+## Circuits, WASM & GPU Decoders
+
+```@docs
+upload_circuit
+list_circuits
+get_circuit
+download_circuit
+update_circuit
+WASM_MAGIC
+to_wasm_bytes
+upload_wasm
+list_wasm_modules
+get_wasm_module
+download_wasm_bytes
+update_wasm_module
+upload_gpu_decoder_config
+list_gpu_decoder_configs
+get_gpu_decoder_config
+download_gpu_decoder_config
+update_gpu_decoder_config
+```
+
+## Jobs, Compilation, Streaming & Checkpointing
 
 ```@docs
 start_execute_job
+start_compile_job
+compile_circuit
 list_jobs
 get_job
 job_status
@@ -146,6 +184,13 @@ job_results
 job_cost
 job_cost_confidence
 execute
+execute_async
+stream_results
+save_job_ref
+load_job_ref
+save_job_manifest
+load_job_manifest
+resume_job
 ```
 
 ## Results & Analysis
@@ -155,6 +200,7 @@ QsysShot
 QsysResult
 fetch_qsys_result
 download_result
+filter_shots
 as_dict
 collate_tags
 to_register_bits
@@ -163,7 +209,10 @@ register_counts
 counts
 bitstring_counts
 z_expectation
+z_expectation_stderr
 mean_result
+mean_result_stderr
+pauli_expectation
 ```
 
 ## Devices
@@ -189,6 +238,9 @@ QNexus.auth
 QNexus.devices
 QNexus.projects
 QNexus.hugr
+QNexus.circuits
+QNexus.wasm_modules
+QNexus.gpu_decoder_configs
 QNexus.jobs
 QNexus.results
 QNexus.context

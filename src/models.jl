@@ -11,22 +11,36 @@ function _parse_datetime(raw)
     raw isa DateTime && return raw
     s = strip(String(raw))
     isempty(s) && return nothing
-    # Strip trailing Z or timezone offset like +00:00 / -05:00
-    s = replace(s, r"Z$" => "")
-    s = replace(s, r"[+-]\d{2}:\d{2}$" => "")
+    offset_min = 0
+    if endswith(s, 'Z')
+        s = s[1:(end - 1)]
+    else
+        om = match(r"([+-])(\d{2}):?(\d{2})$", s)
+        if om !== nothing
+            sign = om.captures[1] == "+" ? 1 : -1
+            hh = parse(Int, om.captures[2])
+            mm = parse(Int, om.captures[3])
+            offset_min = sign * (hh * 60 + mm)
+            s = s[1:(om.offset - 1)]
+        end
+    end
     s = replace(s, ' ' => 'T')
     # Julia Dates.DateTime supports up to millisecond precision (3 digits)
     m = match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?$", s)
     if m !== nothing
         base = m.captures[1]
         frac = m.captures[2]
-        if frac === nothing
-            return DateTime(base, dateformat"yyyy-mm-ddTHH:MM:SS")
+        dt = if frac === nothing
+            DateTime(base, dateformat"yyyy-mm-ddTHH:MM:SS")
+        else
+            ms = rpad(first(frac, min(length(frac), 3)), 3, '0')
+            DateTime("$base.$ms", dateformat"yyyy-mm-ddTHH:MM:SS.sss")
         end
-        ms = rpad(first(frac, min(length(frac), 3)), 3, '0')
-        return DateTime("$base.$ms", dateformat"yyyy-mm-ddTHH:MM:SS.sss")
+        return offset_min == 0 ? dt : dt - Minute(offset_min)
     end
-    return tryparse(DateTime, s)
+    dt = tryparse(DateTime, s)
+    return dt === nothing ? nothing :
+        (offset_min == 0 ? dt : dt - Minute(offset_min))
 end
 
 function _to_string_dict(d::AbstractDict)
@@ -168,6 +182,87 @@ function _parse_hugr_ref(
     attrs = get(data, "attributes", Dict{String,Any}())
     proj = _resolve_included_project(data, included, fallback_project)
     return HUGRRef(UUID(String(data["id"])), _parse_annotations(attrs), proj)
+end
+
+"""
+    CircuitRef
+
+Reference to a TKET quantum circuit stored in a Quantinuum Nexus project.
+"""
+struct CircuitRef
+    id::UUID
+    annotations::Annotations
+    project::ProjectRef
+end
+
+function Base.show(io::IO, c::CircuitRef)
+    nm = something(c.annotations.name, "")
+    print(io, "CircuitRef(name=$(repr(nm)), id=$(c.id))")
+end
+
+function _parse_circuit_ref(
+            data::AbstractDict, included = nothing;
+            fallback_project::Union{ProjectRef,Nothing} = nothing
+        )
+    attrs = get(data, "attributes", Dict{String,Any}())
+    proj = _resolve_included_project(data, included, fallback_project)
+    return CircuitRef(UUID(String(data["id"])), _parse_annotations(attrs), proj)
+end
+
+"""
+    WasmModuleRef
+
+Reference to a WebAssembly (`.wasm`) module stored in a Quantinuum Nexus
+project for real-time classical callouts during circuit execution.
+"""
+struct WasmModuleRef
+    id::UUID
+    annotations::Annotations
+    project::ProjectRef
+end
+
+function Base.show(io::IO, w::WasmModuleRef)
+    nm = something(w.annotations.name, "")
+    print(io, "WasmModuleRef(name=$(repr(nm)), id=$(w.id))")
+end
+
+function _parse_wasm_module_ref(
+            data::AbstractDict, included = nothing;
+            fallback_project::Union{ProjectRef,Nothing} = nothing
+        )
+    attrs = get(data, "attributes", Dict{String,Any}())
+    proj = _resolve_included_project(data, included, fallback_project)
+    return WasmModuleRef(
+        UUID(String(data["id"])), _parse_annotations(attrs), proj
+    )
+end
+
+"""
+    GPUDecoderConfigRef
+
+Reference to a GPU decoder configuration stored in a Quantinuum Nexus project
+for real-time quantum error correction decoding.
+"""
+struct GPUDecoderConfigRef
+    id::UUID
+    annotations::Annotations
+    project::ProjectRef
+end
+
+function Base.show(io::IO, g::GPUDecoderConfigRef)
+    nm = something(g.annotations.name, "")
+    print(io, "GPUDecoderConfigRef(name=$(repr(nm)), id=$(g.id))")
+end
+
+function _parse_gpu_decoder_config_ref(
+            data::AbstractDict, included = nothing;
+            fallback_project::Union{ProjectRef,Nothing} = nothing
+        )
+    attrs = get(data, "attributes", Dict{String,Any}())
+    proj = _resolve_included_project(data, included, fallback_project)
+    return GPUDecoderConfigRef(
+        UUID(String(data["id"])), _parse_annotations(attrs), proj
+    )
 end
 
 """
@@ -393,6 +488,30 @@ function Base.show(io::IO, r::ExecutionResultRef)
     print(
         io,
         "ExecutionResultRef(id=$(r.id), type=$(repr(r.result_type)), " *
+        "status=$(r.last_status_detail.status))"
+    )
+end
+
+"""
+    CompilationResultRef
+
+Reference to a completed compilation job item result returned by
+[`job_results`](@ref) for a [`CompileJobRef`](@ref).
+"""
+struct CompilationResultRef
+    id::UUID
+    program_id::Union{UUID,Nothing}
+    compiled_circuit_id::Union{UUID,Nothing}
+    annotations::Annotations
+    project::ProjectRef
+    last_status_detail::JobStatus
+end
+
+function Base.show(io::IO, r::CompilationResultRef)
+    print(
+        io,
+        "CompilationResultRef(id=$(r.id), " *
+        "compiled_circuit_id=$(repr(r.compiled_circuit_id)), " *
         "status=$(r.last_status_detail.status))"
     )
 end

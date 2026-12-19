@@ -1,8 +1,11 @@
 using Test
+using Aqua: Aqua
 using Base64: base64decode, base64encode
+using DataFrames: DataFrame, nrow
 using Dates: DateTime
 using HTTP: HTTP
 using JSON: JSON
+using Tables: Tables
 using URIs: URIs
 using UUIDs: UUID, uuid4
 using QNexus
@@ -328,7 +331,7 @@ end
                 client       = client
             )
         end
-        @test slept == [5.0, 5.0, 5.0]
+        @test slept == [5.0, 5.0, 10.0]
         @test client.refresh_token == "oat-dev"
         @test client.access_token == "id-dev"
 
@@ -934,6 +937,813 @@ end
         list_projects(; client = cl)
         sort_hits = filter(u -> occursin("sort=-timestamps.created", u), seen_urls)
         @test length(sort_hits) == 3
+    end
+
+    @testset "Security, Auth Deduplication, Retries & Context" begin
+        # In-memory login_with_token never writes disk files on 401 refresh
+        # and logout does not delete existing disk files
+        mktempdir() do fake_home
+            withenv("HOME" => fake_home, "NEXUS_MANAGED_TOKENS" => nothing) do
+                cfg = NexusConfig(;
+                    protocol = "https", domain = "mock.nexus.test",
+                    port = 443, store_tokens = true,
+                    token_path = "~/.qnx/auth"
+                )
+                @test QNexus._token_dir(cfg, "refresh_token") ==
+                    joinpath(fake_home, ".qnx", "auth")
+
+                # Pre-existing token file permissions & atomic write
+                QNexus._write_token(cfg, "refresh_token", "disk-oat")
+                tok_file = joinpath(fake_home, ".qnx", "auth", "token.json")
+                if !Sys.iswindows()
+                    @test (filemode(tok_file) & 0o777) == 0o600
+                    @test (filemode(dirname(tok_file)) & 0o777) == 0o700
+                end
+
+                refresh_hits = Ref(0)
+                tr = (method, url, headers, body) -> begin
+                    uri = URIs.URI(url)
+                    if method == "POST" && uri.path == "/auth/tokens/refresh"
+                        refresh_hits[] += 1
+                        return json_resp(
+                            200, Dict("ok" => true);
+                            headers = [
+                                "Set-Cookie" => "myqos_id=mem-id-$(refresh_hits[])",
+                                "Set-Cookie" => "myqos_oat=mem-oat-$(refresh_hits[])"
+                            ]
+                        )
+                    elseif method == "GET" && uri.path == "/auth/tokens"
+                        cookie = QNexus._header_value(headers, "cookie")
+                        if cookie !== nothing && occursin("myqos_id=mem-id-1", cookie)
+                            return json_resp(401, Dict("error" => "expired"))
+                        end
+                        return json_resp(
+                            200, Dict("token_status" => Dict("ttl" => 7200))
+                        )
+                    end
+                    return json_resp(404, Dict("error" => "nope"))
+                end
+
+                cl = NexusClient(; config = cfg, transport = tr, load_tokens = false)
+                login_with_token("mem-oat-0"; client = cl)
+                @test cl.in_memory_tokens == true
+                @test cl.access_token == "mem-id-1"
+                @test cl.refresh_token == "mem-oat-1"
+                # Disk file untouched
+                @test QNexus._read_token(cfg, "refresh_token") == "disk-oat"
+
+                # Trigger 401 refresh; still must not touch disk
+                @test get_token_expiry(; client = cl) == 7200
+                @test cl.access_token == "mem-id-2"
+                @test cl.refresh_token == "mem-oat-2"
+                @test QNexus._read_token(cfg, "refresh_token") == "disk-oat"
+                @test !isfile(joinpath(fake_home, ".qnx", "auth", "id.json"))
+
+                # Logout leaves disk token intact for in-memory sessions
+                logout(; client = cl)
+                @test QNexus._read_token(cfg, "refresh_token") == "disk-oat"
+                @test cl.in_memory_tokens == false
+
+                # Missing myqos_id cookie on login_with_token throws
+                bad_tr = (m, u, h, b) -> json_resp(200, Dict("ok" => true))
+                bad_cl = NexusClient(;
+                    config = cfg, transport = bad_tr, load_tokens = false
+                )
+                @test_throws AuthenticationError login_with_token(
+                    "oat-bad"; client = bad_cl
+                )
+            end
+        end
+
+        # Concurrent 401 refresh deduplication
+        refresh_count = Ref(0)
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false, max_retries = 2,
+            retry_backoff = 0.01
+        )
+        dedup_tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            if method == "POST" && uri.path == "/auth/tokens/refresh"
+                sleep(0.05)
+                refresh_count[] += 1
+                return json_resp(
+                    200, Dict("ok" => true);
+                    headers = ["Set-Cookie" => "myqos_id=fresh-dedup"]
+                )
+            elseif method == "GET" && uri.path == "/auth/tokens"
+                cookie = QNexus._header_value(headers, "cookie")
+                if cookie !== nothing && occursin("myqos_id=stale-dedup", cookie)
+                    sleep(0.02)
+                    return json_resp(401, Dict("error" => "expired"))
+                end
+                return json_resp(200, Dict("token_status" => Dict("ttl" => 1000)))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        dedup_cl = NexusClient(;
+            config = cfg, access_token = "stale-dedup",
+            refresh_token = "oat-dedup", transport = dedup_tr,
+            load_tokens = false, in_memory_tokens = true
+        )
+        tasks = [@async get_token_expiry(; client = dedup_cl) for _ in 1:5]
+        @test all(fetch(t) == 1000 for t in tasks)
+        @test refresh_count[] == 1
+
+        # Transient retry on GET (429 Retry-After + 503 + EOFError)
+        # and no retry on POST by default
+        get_attempts = Ref(0)
+        post_attempts = Ref(0)
+        slept = Float64[]
+        retry_tr = (method, url, headers, body) -> begin
+            if method == "GET"
+                get_attempts[] += 1
+                if get_attempts[] == 1
+                    return json_resp(
+                        429, Dict("error" => "slow");
+                        headers = ["Retry-After" => "1.5"]
+                    )
+                elseif get_attempts[] == 2
+                    throw(EOFError())
+                end
+                return json_resp(200, Dict("ok" => true))
+            elseif method == "POST"
+                post_attempts[] += 1
+                return json_resp(503, Dict("error" => "down"))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        retry_cl = NexusClient(;
+            config = cfg, access_token = "tok", refresh_token = "oat",
+            transport = retry_tr, load_tokens = false
+        )
+        resp = request_json(
+            retry_cl, "GET", "/test"; retry_sleep_fn = s -> push!(slept, s)
+        )
+        @test resp.status == 200
+        @test get_attempts[] == 3
+        @test slept[1] == 1.5
+        @test length(slept) == 2
+
+        post_resp = request_json(
+            retry_cl, "POST", "/test"; body = Dict("a" => 1),
+            retry_sleep_fn = s -> push!(slept, s)
+        )
+        @test post_resp.status == 503
+        @test post_attempts[] == 1
+
+        # Config validation & env vars
+        @test_throws ArgumentError NexusConfig(; connect_timeout = 0)
+        @test_throws ArgumentError NexusConfig(; read_timeout = -1)
+        @test_throws ArgumentError NexusConfig(; max_retries = -1)
+        @test_throws ArgumentError NexusConfig(; retry_backoff = -0.1)
+        withenv(
+            "NEXUS_CONNECT_TIMEOUT_SECONDS" => "12.5",
+            "NEXUS_READ_TIMEOUT_SECONDS"    => "45",
+            "NEXUS_MAX_RETRIES"             => "4",
+            "NEXUS_RETRY_BACKOFF_SECONDS"   => "0.25"
+        ) do
+            ec = NexusConfig()
+            @test ec.connect_timeout == 12.5
+            @test ec.read_timeout == 45.0
+            @test ec.max_retries == 4
+            @test ec.retry_backoff == 0.25
+        end
+
+        # OAuth lowercase authorization_pending & slow_down
+        dev_polls = Ref(0)
+        dev_slept = Float64[]
+        dev_tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            if uri.path == "/auth/device/device_authorization"
+                return json_resp(
+                    200,
+                    Dict(
+                        "user_code" => "X", "device_code" => "Y",
+                        "verification_uri_complete" => "https://example.test",
+                        "expires_in" => 60, "interval" => 2
+                    )
+                )
+            elseif uri.path == "/auth/device/token"
+                dev_polls[] += 1
+                if dev_polls[] == 1
+                    return json_resp(400, Dict("error" => "authorization_pending"))
+                elseif dev_polls[] == 2
+                    return json_resp(400, Dict("error" => "slow_down"))
+                end
+                return json_resp(
+                    200, Dict("refresh_token" => "oat-s", "access_token" => "id-s")
+                )
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        dev_cl = NexusClient(;
+            config = cfg, transport = dev_tr, load_tokens = false
+        )
+        redirect_stdout(devnull) do
+            login(;
+                force = true, open_browser = false,
+                poll_fn = s -> push!(dev_slept, s), client = dev_cl
+            )
+        end
+        @test dev_slept == [2.0, 2.0, 7.0]
+
+        # Context helpers
+        set_active_scope!("user")
+        set_target_region!(nothing)
+        @test get_active_scope() == "user"
+        @test get_target_region() === nothing
+        @test get_active_batch_id() === nothing
+        with_scope("org_admin") do
+            @test get_active_scope() == "org_admin"
+            with_target_region(:sg) do
+                @test get_target_region() == "sg"
+            end
+            @test get_target_region() === nothing
+        end
+        @test get_active_scope() == "user"
+        p_ctx = ProjectRef(uuid4(), Annotations(; name = "ctx"), nothing, false)
+        with_context(;
+            project = p_ctx, properties = Dict("k" => "v"),
+            scope = "team", target_region = "us"
+        ) do
+            @test get_active_project() === p_ctx
+            @test get_active_scope() == "team"
+            @test get_target_region() == "us"
+            @test QNexus._merge_properties(nothing) == Dict{String,Any}("k" => "v")
+        end
+    end
+
+    @testset "Datetime TZ, PATCH Preservation, Filters & Escaping" begin
+        @test QNexus._parse_datetime("2026-10-23T20:00:00+08:00") ==
+            DateTime(2026, 10, 23, 12, 0, 0)
+        @test QNexus._parse_datetime("2026-10-23T07:00:00-05:00") ==
+            DateTime(2026, 10, 23, 12, 0, 0)
+        @test QNexus._parse_datetime("2026-10-23T20:00:00+0530") ==
+            DateTime(2026, 10, 23, 14, 30, 0)
+        @test QNexus._parse_datetime("2026-10-23T12:00:00.123456Z") ==
+            DateTime(2026, 10, 23, 12, 0, 0, 123)
+
+        # Property filter escaping
+        @test QNexus._format_property_filter("tag", "a\"b\\c") ==
+            "(tag,\"a\\\"b\\\\c\")"
+
+        proj_id = uuid4()
+        hugr_id = uuid4()
+        proj_body = Ref{Any}(nothing)
+        patch_proj_body = Ref{Any}(nothing)
+        patch_hugr_body = Ref{Any}(nothing)
+        seen_urls = String[]
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+        tr = (method, url, headers, body) -> begin
+            push!(seen_urls, url)
+            uri = URIs.URI(url)
+            b = isempty(body) ? nothing : JSON.parse(String(copy(body)))
+            if method == "POST" && uri.path == "/api/projects/v1beta2"
+                proj_body[] = b
+                return json_resp(
+                    201, Dict("data" => make_project_data(proj_id, "p"))
+                )
+            elseif method == "PATCH" && uri.path == "/api/projects/v1beta2/$proj_id"
+                patch_proj_body[] = b
+                return json_resp(
+                    200, Dict("data" => make_project_data(proj_id, "p"; archived = true))
+                )
+            elseif method == "PATCH" && uri.path == "/api/hugr/v1beta/$hugr_id"
+                patch_hugr_body[] = b
+                return json_resp(
+                    200,
+                    Dict(
+                        "data" => make_hugr_data(
+                            hugr_id, "h2", proj_id,
+                            base64encode(Vector{UInt8}(codeunits("HUGRiHJv)@x")))
+                        ),
+                        "included" => [make_project_data(proj_id, "p")]
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/projects/v1beta2"
+                return json_resp(
+                    200, Dict("data" => Any[], "links" => Dict("next" => nothing))
+                )
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3"
+                return json_resp(
+                    200, Dict("data" => Any[], "links" => Dict("next" => nothing))
+                )
+            elseif method == "GET" && occursin("/api/machines/v1beta/", uri.path)
+                return json_resp(200, Dict("state" => "online"))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = tr, load_tokens = false
+        )
+
+        # create_project merges with_properties
+        proj = with_properties(Dict("env" => "hpc")) do
+            create_project("p"; properties = Dict("step" => 1), client = cl)
+        end
+        @test proj_body[]["data"]["attributes"]["properties"] ==
+            Dict("env" => "hpc", "step" => 1)
+
+        # update_project omits unset fields
+        update_project(proj; name = "new-name", client = cl)
+        @test patch_proj_body[]["data"]["attributes"] == Dict("name" => "new-name")
+
+        # update_hugr preserves existing properties
+        href = HUGRRef(
+            hugr_id,
+            Annotations(; name = "h1", properties = Dict("keep" => "yes")),
+            proj
+        )
+        update_hugr(href; name = "h2", client = cl)
+        @test patch_hugr_body[]["data"]["attributes"]["properties"] ==
+            Dict("keep" => "yes")
+
+        # list_projects & list_jobs accept properties filter
+        list_projects(; properties = Dict("team" => "hpc"), client = cl)
+        list_jobs(; properties = Dict("run" => 7), client = cl)
+        @test count(u -> occursin("filter%5Bproperties%5D=", u), seen_urls) == 2
+
+        # device_status escapes path segments
+        device_status("dev/with space"; client = cl)
+        @test any(u -> occursin("dev%2Fwith%20space/status", u), seen_urls)
+    end
+
+    @testset "Estimate Cost, Incomplete Execute, Batch, Async, Stream & Checkpoints" begin
+        proj_id = uuid4()
+        hugr_id = uuid4()
+        job_id  = uuid4()
+        res_id1 = uuid4()
+        res_id2 = uuid4()
+        proj = ProjectRef(proj_id, Annotations(; name = "p-hpc"), nothing, false)
+        href1 = HUGRRef(hugr_id, Annotations(; name = "h1"), proj)
+        sample_env = Vector{UInt8}(codeunits("HUGRiHJv)@auto"))
+        uploaded_hugrs = Ref(0)
+        submitted_bodies = Any[]
+        stream_poll = Ref(0)
+
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+        tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            q = URIs.queryparams(uri)
+            b = isempty(body) ? nothing : JSON.parse(String(copy(body)))
+            if method == "POST" && uri.path == "/api/hugr/v1beta2"
+                uploaded_hugrs[] += 1
+                return json_resp(
+                    201,
+                    Dict(
+                        "data" => make_hugr_data(
+                            hugr_id, b["data"]["attributes"]["name"],
+                            proj_id, b["data"]["attributes"]["contents"]
+                        ),
+                        "included" => [make_project_data(proj_id, "p-hpc")]
+                    )
+                )
+            elseif method == "POST" && uri.path == "/api/jobs/v1beta3"
+                push!(submitted_bodies, b)
+                return json_resp(
+                    202,
+                    Dict(
+                        "data" => make_job_data(job_id, proj_id, "SUBMITTED"),
+                        "included" => [make_project_data(proj_id, "p-hpc")]
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id/attributes/status"
+                if uri.query == "" || occursin("scope=", uri.query)
+                    stream_poll[] += 1
+                end
+                st = stream_poll[] < 2 ? "RUNNING" : "COMPLETED"
+                return json_resp(200, Dict("status" => st, "message" => st))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id"
+                item1 = Dict(
+                    "program_id"  => string(hugr_id),
+                    "result_id"   => string(res_id1),
+                    "result_type" => "QSYS",
+                    "item_id"     => 1,
+                    "status"      => Dict(
+                        "status" => "COMPLETED", "message" => "ok",
+                        "cost" => 1.5, "cost_confidence" => 0.9
+                    )
+                )
+                item2 = if stream_poll[] < 2
+                    Dict(
+                        "program_id" => string(hugr_id),
+                        "item_id"    => 2,
+                        "status"     => Dict("status" => "RUNNING", "message" => "busy")
+                    )
+                else
+                    Dict(
+                        "program_id"  => string(hugr_id),
+                        "result_id"   => string(res_id2),
+                        "result_type" => "QSYS",
+                        "item_id"     => 2,
+                        "status"      => Dict(
+                            "status" => "COMPLETED", "message" => "ok",
+                            "cost" => 2.0, "cost_confidence" => 0.95
+                        )
+                    )
+                end
+                return json_resp(
+                    200,
+                    Dict(
+                        "data" => make_job_data(
+                            job_id, proj_id, stream_poll[] < 2 ? "RUNNING" : "COMPLETED";
+                            items = [item1, item2], cost = 3.5
+                        ),
+                        "included" => [make_project_data(proj_id, "p-hpc")]
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id1"
+                if get(q, "chunk_number", "0") == "0"
+                    return json_resp(
+                        200,
+                        Dict(
+                            "data" => Dict(
+                                "id" => string(res_id1), "type" => "partialqsysresult",
+                                "attributes" => Dict("results" => [[["c", 0]]])
+                            )
+                        )
+                    )
+                end
+                return json_resp(404, Dict("error" => "done"))
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id2"
+                if get(q, "chunk_number", "0") == "0"
+                    return json_resp(
+                        200,
+                        Dict(
+                            "data" => Dict(
+                                "id" => string(res_id2), "type" => "partialqsysresult",
+                                "attributes" => Dict("results" => [[["c", 1]]])
+                            )
+                        )
+                    )
+                end
+                return json_resp(404, Dict("error" => "done"))
+            end
+            return json_resp(404, Dict("error" => "unhandled $method $(uri.path)"))
+        end
+        cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = tr, load_tokens = false
+        )
+
+        # estimate_cost auto-uploads raw HUGR bytes
+        stream_poll[] = 10
+        cc = estimate_cost(
+            sample_env, 100; project = proj, poll_interval = 0.0, client = cl
+        )
+        @test uploaded_hugrs[] == 1
+        @test cc == [(1.5, 0.9), (2.0, 0.95)]
+
+        # execute(...; allow_incomplete = true) returns IncompleteJobItemRef
+        stream_poll[] = 0
+        inc_res = execute(
+            [href1, href1], [10, 10], HeliosConfig(; system_name = "Helios-1E");
+            name = "inc", project = proj, allow_incomplete = true,
+            sleep_fn = _ -> nothing, client = cl
+        )
+        @test length(inc_res) == 2
+        @test all(r -> r isa QsysResult, inc_res)
+
+        # Direct job_results with allow_incomplete returning IncompleteJobItemRef
+        stream_poll[] = 0
+        j_inc = start_execute_job(
+            [href1, href1], 10, HeliosConfig(; system_name = "Helios-1E");
+            name = "inc-direct", project = proj, client = cl
+        )
+        jrefs_inc = job_results(j_inc; allow_incomplete = true, client = cl)
+        @test jrefs_inc[1] isa ExecutionResultRef
+        @test jrefs_inc[2] isa IncompleteJobItemRef
+
+        # Direct call returning IncompleteJobItemRef without waiting
+        stream_poll[] = 0
+        job = start_execute_job(
+            [href1, href1], 10, HeliosConfig(; system_name = "Helios-1E");
+            name = "st-job", project = proj, client = cl
+        )
+        streamed = collect(stream_results(job; sleep_fn = _ -> nothing, client = cl))
+        @test length(streamed) == 2
+        @test streamed[1][1] == 1 && QNexus.bitstring_counts(streamed[1][2], "c") == Dict("0" => 1)
+        @test streamed[2][1] == 2 && QNexus.bitstring_counts(streamed[2][2], "c") == Dict("1" => 1)
+
+        # with_batch injects attempt_batching, batch_id, max_batch_cost
+        explicit_bid = uuid4()
+        with_batch(; max_batch_cost = 50.0) do bid
+            start_execute_job(
+                href1, 10, HeliosConfig(; system_name = "Helios-1");
+                name = "b1", project = proj, client = cl
+            )
+            bc1 = submitted_bodies[end]["data"]["attributes"]["definition"]["backend_config"]
+            @test bc1["attempt_batching"] == true
+            @test bc1["batch_id"] == string(bid)
+            @test bc1["max_batch_cost"] == 50.0
+
+            # QuantinuumConfig inherits batch too
+            start_execute_job(
+                href1, 10, QuantinuumConfig(; device_name = "H2-1");
+                name = "b2", project = proj, client = cl
+            )
+            bc2 = submitted_bodies[end]["data"]["attributes"]["definition"]["backend_config"]
+            @test bc2["attempt_batching"] == true
+            @test bc2["batch_id"] == string(bid)
+
+            # Explicit batch_id is not overridden
+            start_execute_job(
+                href1, 10,
+                HeliosConfig(; system_name = "Helios-1", batch_id = explicit_bid);
+                name = "b3", project = proj, client = cl
+            )
+            bc3 = submitted_bodies[end]["data"]["attributes"]["definition"]["backend_config"]
+            @test bc3["batch_id"] == string(explicit_bid)
+        end
+
+        # execute_async preserves task-local client & project
+        stream_poll[] = 10
+        task = with_client(cl) do
+            with_project(proj) do
+                execute_async(
+                    href1, 10, HeliosConfig(; system_name = "Helios-1E");
+                    name = "async-run", sleep_fn = _ -> nothing
+                )
+            end
+        end
+        async_res = fetch(task)
+        @test async_res isa QsysResult
+
+        # Checkpointing & resume_job
+        mktempdir() do dir
+            ckpt = joinpath(dir, "job.json")
+            manifest = joinpath(dir, "jobs.json")
+            save_job_ref(ckpt, job; metadata = Dict("step" => 3))
+            loaded = load_job_ref(ckpt)
+            @test loaded.id == job.id
+            @test loaded.project.id == proj.id
+            @test loaded.annotations.name == job.annotations.name
+
+            save_job_manifest(manifest, [job])
+            mloaded = load_job_manifest(manifest)
+            @test length(mloaded) == 1 && mloaded[1].id == job.id
+
+            stream_poll[] = 10
+            resumed_ref = resume_job(ckpt; wait = false, download = false, client = cl)
+            @test resumed_ref isa ExecuteJobRef && resumed_ref.id == job.id
+
+            resumed_res = resume_job(ckpt; sleep_fn = _ -> nothing, client = cl)
+            @test length(resumed_res) == 2
+            @test all(r -> r isa QsysResult, resumed_res)
+        end
+    end
+
+    @testset "Circuits, Compile Jobs, WASM & GPU Decoders" begin
+        proj_id = uuid4()
+        circ_id = uuid4()
+        comp_id = uuid4()
+        cjob_id = uuid4()
+        wasm_id = uuid4()
+        gpu_id  = uuid4()
+        proj = ProjectRef(proj_id, Annotations(; name = "p-ext"), nothing, false)
+        wasm_bytes = vcat(WASM_MAGIC, UInt8[0x01, 0x00, 0x00, 0x00])
+        circ_dict = Dict("qubits" => Any[], "bits" => Any[], "commands" => Any[])
+        gpu_yaml = "decoders:\n  - id: 0\n    type: nv-qldpc-decoder\n"
+        last_exec_def = Ref{Any}(nothing)
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+
+        make_ann_obj = (typ, id, nm, contents) -> Dict(
+            "type" => typ, "id" => string(id),
+            "attributes" => Dict(
+                "name" => nm, "properties" => Dict("orig" => true),
+                "contents" => contents, "timestamps" => SAMPLE_TS
+            ),
+            "relationships" => Dict(
+                "project" => Dict(
+                    "data" => Dict("id" => string(proj_id), "type" => "project")
+                )
+            )
+        )
+
+        tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            b = isempty(body) ? nothing : JSON.parse(String(copy(body)))
+            # Circuits
+            if method == "POST" && uri.path == "/api/circuits/v1beta2"
+                return json_resp(
+                    201,
+                    Dict(
+                        "data" => make_ann_obj("circuit", circ_id, "c1", circ_dict),
+                        "included" => [make_project_data(proj_id, "p-ext")]
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/circuits/v1beta2"
+                return json_resp(
+                    200,
+                    Dict(
+                        "data" => [make_ann_obj("circuit", circ_id, "c1", circ_dict)],
+                        "links" => Dict("next" => nothing)
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/circuits/v1beta2/$comp_id"
+                return json_resp(
+                    200,
+                    Dict("data" => make_ann_obj("circuit", comp_id, "c1-opt", circ_dict))
+                )
+            elseif method == "GET" && uri.path == "/api/circuits/v1beta2/$circ_id"
+                return json_resp(
+                    200,
+                    Dict("data" => make_ann_obj("circuit", circ_id, "c1", circ_dict))
+                )
+            elseif method == "PATCH" && uri.path == "/api/circuits/v1beta2/$circ_id"
+                @test b["data"]["attributes"]["properties"]["orig"] == true
+                return json_resp(
+                    200,
+                    Dict("data" => make_ann_obj("circuit", circ_id, "c1-u", circ_dict))
+                )
+            # WASM
+            elseif method == "POST" && uri.path == "/api/wasm/v1beta2"
+                return json_resp(
+                    201,
+                    Dict(
+                        "data" => make_ann_obj(
+                            "wasm_module", wasm_id, "w1", base64encode(wasm_bytes)
+                        )
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/wasm/v1beta2/$wasm_id"
+                return json_resp(
+                    200,
+                    Dict(
+                        "data" => make_ann_obj(
+                            "wasm_module", wasm_id, "w1", base64encode(wasm_bytes)
+                        )
+                    )
+                )
+            # GPU decoder configs
+            elseif method == "POST" && uri.path == "/api/gpu_decoder_configs/v1beta"
+                return json_resp(
+                    201,
+                    Dict(
+                        "data" => make_ann_obj("gpu_decoder_config", gpu_id, "g1", gpu_yaml)
+                    )
+                )
+            elseif method == "GET" && uri.path == "/api/gpu_decoder_configs/v1beta/$gpu_id"
+                return json_resp(
+                    200,
+                    Dict(
+                        "data" => make_ann_obj("gpu_decoder_config", gpu_id, "g1", gpu_yaml)
+                    )
+                )
+            # Jobs (compile + execute with wasm/gpu refs)
+            elseif method == "POST" && uri.path == "/api/jobs/v1beta3"
+                jtype = b["data"]["attributes"]["job_type"]
+                if jtype == "compile"
+                    @test b["data"]["attributes"]["definition"]["job_definition_type"] ==
+                        "compile_job_definition"
+                    return json_resp(
+                        202,
+                        Dict("data" => make_job_data(cjob_id, proj_id, "SUBMITTED"; job_type = "compile"))
+                    )
+                end
+                last_exec_def[] = b["data"]["attributes"]["definition"]
+                return json_resp(
+                    202,
+                    Dict("data" => make_job_data(uuid4(), proj_id, "SUBMITTED"))
+                )
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$cjob_id/attributes/status"
+                return json_resp(200, Dict("status" => "COMPLETED", "message" => "ok"))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$cjob_id"
+                item = Dict(
+                    "program_id"          => string(circ_id),
+                    "result_id"           => string(uuid4()),
+                    "compiled_circuit_id" => string(comp_id),
+                    "item_id"             => 1,
+                    "status"              => Dict("status" => "COMPLETED", "message" => "ok")
+                )
+                return json_resp(
+                    200,
+                    Dict(
+                        "data" => make_job_data(
+                            cjob_id, proj_id, "COMPLETED";
+                            items = [item], job_type = "compile"
+                        )
+                    )
+                )
+            end
+            return json_resp(404, Dict("error" => "nope $method $(uri.path)"))
+        end
+        cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = tr, load_tokens = false
+        )
+
+        # Circuits + compile_circuit
+        cref = upload_circuit(circ_dict; name = "c1", project = proj, client = cl)
+        @test cref.id == circ_id
+        @test length(list_circuits(; project = proj, client = cl)) == 1
+        @test download_circuit(cref; client = cl) == circ_dict
+        @test update_circuit(cref; name = "c1-u", client = cl).annotations.name == "c1-u"
+
+        compiled = compile_circuit(
+            cref, QuantinuumConfig(; device_name = "H2-1E");
+            name = "opt", project = proj, sleep_fn = _ -> nothing, client = cl
+        )
+        @test compiled isa CircuitRef && compiled.id == comp_id
+
+        # WASM & GPU decoders + execute wiring
+        @test_throws ArgumentError upload_wasm(UInt8[1, 2, 3]; name = "bad", project = proj, client = cl)
+        wref = upload_wasm(wasm_bytes; name = "w1", project = proj, client = cl)
+        @test download_wasm_bytes(wref; client = cl) == wasm_bytes
+        gref = upload_gpu_decoder_config(gpu_yaml; name = "g1", project = proj, client = cl)
+        @test download_gpu_decoder_config(gref; client = cl) == gpu_yaml
+
+        start_execute_job(
+            compiled, 100, HeliosConfig(; system_name = "Helios-1");
+            name = "qec", project = proj,
+            wasm_module = wref, gpu_decoder_config = gref, client = cl
+        )
+        @test last_exec_def[]["wasm_module_id"] == string(wasm_id)
+        @test last_exec_def[]["gpu_decoder_config_id"] == string(gpu_id)
+
+        # Submodule aliases
+        @test QNexus.circuits.get(; id = circ_id, client = cl).id == circ_id
+        @test QNexus.wasm_modules.get(; id = wasm_id, client = cl).id == wasm_id
+        @test QNexus.gpu_decoder_configs.get(; id = gpu_id, client = cl).id == gpu_id
+    end
+
+    @testset "Result Stats, Post-Selection, Tables.jl, DataFramesExt & Aqua" begin
+        # Missing tags, last_only, deterministic register ordering
+        s1 = QsysShot(Pair{String,Any}[
+            "c0" => 0, "c1" => 0, "flag" => 0, "v" => 1.0, "v" => 3.0
+        ])
+        s2 = QsysShot(Pair{String,Any}["c0" => 1, "flag" => 1])  # missing c1
+        s3 = QsysShot(Pair{String,Any}[
+            "c0" => 1, "c1" => 1, "flag" => 0, "v" => 5.0
+        ])
+        res = QsysResult([s1, s2, s3])
+
+        @test bitstring_counts(res, ["c0", "c1"]) == Dict("00" => 1, "11" => 1)
+        @test_throws ArgumentError bitstring_counts(
+            res, ["c0", "c1"]; skip_missing = false
+        )
+        @test counts(res, "v") == Dict{Any,Int}(1.0 => 1, 3.0 => 1, 5.0 => 1)
+        @test counts(res, "v"; last_only = true) == Dict{Any,Int}(3.0 => 1, 5.0 => 1)
+        @test mean_result(res, "v") == 3.0
+        @test mean_result(res, "v"; last_only = true) == 4.0
+
+        kept = filter_shots(s -> as_dict(s)["flag"] == 0, res)
+        @test length(kept) == 2
+
+        mu_z, se_z = z_expectation_stderr(kept, "c0")
+        @test mu_z == 0.0
+        @test se_z ≈ 1.0
+
+        mu_m, se_m = mean_result_stderr(res, "v"; last_only = true)
+        @test mu_m == 4.0
+        @test se_m ≈ 1.0
+
+        e, se_e = pauli_expectation([0.5 => kept, -1.5 => kept], "c0")
+        @test e == 0.0
+        @test se_e ≈ sqrt(0.5^2 + 1.5^2)
+
+        # Deterministic register order: later entry wins
+        @test to_register_bits(QsysShot(["r" => [0, 0], "r[1]" => 1])) ==
+            Dict("r" => "01")
+
+        # Unicode & newline formatting in NexusTable
+        dev_uni = Device(
+            "Quantinuum", "αβγ\n" * repeat("x", 100), true, Dict{String,Any}()
+        )
+        plain_uni = sprint(show, MIME("text/plain"), df([dev_uni]))
+        @test !occursin("\n\n", plain_uni)
+        @test occursin("…", plain_uni)
+        @test length(split(plain_uni, '\n')) == 3
+
+        # QNexusTablesExt & QNexusDataFramesExt
+        t_dev = df([dev_uni])
+        @test Tables.istable(typeof(t_dev))
+        @test Tables.columnnames(t_dev) == (:device_name, :backend_name, :nexus_hosted)
+        @test Tables.getcolumn(t_dev, 2) == ["Quantinuum"]
+        @test length(Tables.rows(t_dev)) == 1
+        df_dev = DataFrame(t_dev)
+        @test size(df_dev) == (1, 3)
+        @test size(DataFrame(Device[])) == (0, 3)
+
+        @test Tables.istable(typeof(res))
+        @test :c0 in Tables.columnnames(res)
+        @test Tables.getcolumn(res, :c1) == Any[0, nothing, 1]
+        df_qsys = DataFrame(res)
+        @test nrow(df_qsys) == 3
+
+        # Aqua quality assurance
+        Aqua.test_all(QNexus)
     end
 
 end

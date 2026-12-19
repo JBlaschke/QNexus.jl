@@ -70,17 +70,37 @@ function _parse_bool(raw::AbstractString, default::Bool)
     return default
 end
 
+function _parse_positive_float(raw::AbstractString, name::AbstractString)
+    t = tryparse(Float64, strip(raw))
+    t === nothing && throw(ArgumentError(
+        "$name must be a number, got $(repr(raw))"
+    ))
+    t <= 0 && throw(ArgumentError("$name must be > 0, got $t"))
+    return t
+end
+
+function _parse_nonneg_float(raw::AbstractString, name::AbstractString)
+    t = tryparse(Float64, strip(raw))
+    t === nothing && throw(ArgumentError(
+        "$name must be a number, got $(repr(raw))"
+    ))
+    t < 0 && throw(ArgumentError("$name must be >= 0, got $t"))
+    return t
+end
+
+function _parse_nonneg_int(raw::AbstractString, name::AbstractString)
+    n = tryparse(Int, strip(raw))
+    n === nothing && throw(ArgumentError(
+        "$name must be an integer, got $(repr(raw))"
+    ))
+    n < 0 && throw(ArgumentError("$name must be >= 0, got $n"))
+    return n
+end
+
 function _parse_optional_timeout(raw::AbstractString)
     s = strip(raw)
     isempty(s) && return nothing
-    t = tryparse(Float64, s)
-    t === nothing && throw(ArgumentError(
-        "NEXUS_DEFAULT_JOB_TIMEOUT_SECONDS must be a number, got $(repr(raw))"
-    ))
-    t <= 0 && throw(ArgumentError(
-        "NEXUS_DEFAULT_JOB_TIMEOUT_SECONDS must be > 0, got $t"
-    ))
-    return t
+    return _parse_positive_float(s, "NEXUS_DEFAULT_JOB_TIMEOUT_SECONDS")
 end
 
 """
@@ -98,6 +118,10 @@ from `ENV` and the optional dotenv file at `NEXUS_CONFIG_FILE` (default
 - `NEXUS_TOKEN_PATH` (default `".qnx/auth"`)
 - `NEXUS_MANAGED_TOKEN_PATH` (default `".qnx/managed_auth"`)
 - `NEXUS_DEFAULT_JOB_TIMEOUT_SECONDS` (default `nothing`)
+- `NEXUS_CONNECT_TIMEOUT_SECONDS` (default `30.0`)
+- `NEXUS_READ_TIMEOUT_SECONDS` (default `60.0`)
+- `NEXUS_MAX_RETRIES` (default `3`)
+- `NEXUS_RETRY_BACKOFF_SECONDS` (default `0.5`)
 """
 mutable struct NexusConfig
     protocol::String
@@ -108,6 +132,10 @@ mutable struct NexusConfig
     token_path::String
     managed_token_path::String
     default_job_timeout::Union{Float64,Nothing}
+    connect_timeout::Float64
+    read_timeout::Float64
+    max_retries::Int
+    retry_backoff::Float64
 end
 
 function NexusConfig(;
@@ -121,7 +149,11 @@ function NexusConfig(;
             store_tokens::Union{Bool,Nothing}       = nothing,
             token_path::Union{AbstractString,Nothing}         = nothing,
             managed_token_path::Union{AbstractString,Nothing} = nothing,
-            default_job_timeout::Union{Real,Nothing,Missing}  = missing
+            default_job_timeout::Union{Real,Nothing,Missing}  = missing,
+            connect_timeout::Union{Real,Nothing}              = nothing,
+            read_timeout::Union{Real,Nothing}                 = nothing,
+            max_retries::Union{Int,Nothing}                   = nothing,
+            retry_backoff::Union{Real,Nothing}                = nothing
         )
     fvals = _load_env_file(config_file)
     proto = protocol !== nothing ? String(protocol) :
@@ -149,9 +181,63 @@ function NexusConfig(;
     elseif default_job_timeout === nothing
         nothing
     else
-        Float64(default_job_timeout)
+        val = Float64(default_job_timeout)
+        val <= 0 && throw(ArgumentError(
+            "default_job_timeout must be > 0, got $val"
+        ))
+        val
     end
-    return NexusConfig(proto, dom, prt, vssl, stoks, tpath, mpath, tout)
+    ctout = if connect_timeout !== nothing
+        val = Float64(connect_timeout)
+        val <= 0 && throw(ArgumentError(
+            "connect_timeout must be > 0, got $val"
+        ))
+        val
+    else
+        _parse_positive_float(
+            _cfg_get(fvals, ["NEXUS_CONNECT_TIMEOUT_SECONDS"], "30.0"),
+            "NEXUS_CONNECT_TIMEOUT_SECONDS"
+        )
+    end
+    rtout = if read_timeout !== nothing
+        val = Float64(read_timeout)
+        val <= 0 && throw(ArgumentError(
+            "read_timeout must be > 0, got $val"
+        ))
+        val
+    else
+        _parse_positive_float(
+            _cfg_get(fvals, ["NEXUS_READ_TIMEOUT_SECONDS"], "60.0"),
+            "NEXUS_READ_TIMEOUT_SECONDS"
+        )
+    end
+    mret = if max_retries !== nothing
+        max_retries < 0 && throw(ArgumentError(
+            "max_retries must be >= 0, got $max_retries"
+        ))
+        max_retries
+    else
+        _parse_nonneg_int(
+            _cfg_get(fvals, ["NEXUS_MAX_RETRIES"], "3"),
+            "NEXUS_MAX_RETRIES"
+        )
+    end
+    rback = if retry_backoff !== nothing
+        val = Float64(retry_backoff)
+        val < 0 && throw(ArgumentError(
+            "retry_backoff must be >= 0, got $val"
+        ))
+        val
+    else
+        _parse_nonneg_float(
+            _cfg_get(fvals, ["NEXUS_RETRY_BACKOFF_SECONDS"], "0.5"),
+            "NEXUS_RETRY_BACKOFF_SECONDS"
+        )
+    end
+    return NexusConfig(
+        proto, dom, prt, vssl, stoks, tpath, mpath, tout,
+        ctout, rtout, mret, rback
+    )
 end
 
 """
@@ -183,9 +269,13 @@ mutable struct NexusContext
     properties::Dict{String,Any}
     scope::String
     target_region::Union{String,Nothing}
+    batch_id::Union{UUID,Nothing}
+    max_batch_cost::Union{Float64,Nothing}
 end
 
-const _GLOBAL_CONTEXT = NexusContext(nothing, Dict{String,Any}(), "user", nothing)
+const _GLOBAL_CONTEXT = NexusContext(
+    nothing, Dict{String,Any}(), "user", nothing, nothing, nothing
+)
 const _CTX_KEY = :__qnexus_context__
 
 function _current_context()::NexusContext
@@ -194,8 +284,23 @@ end
 
 function _copy_context(ctx::NexusContext)
     return NexusContext(
-        ctx.active_project, copy(ctx.properties), ctx.scope, ctx.target_region
+        ctx.active_project, copy(ctx.properties), ctx.scope,
+        ctx.target_region, ctx.batch_id, ctx.max_batch_cost
     )
+end
+
+function _run_with_context(f::Function, ctx::NexusContext)
+    prev = get(task_local_storage(), _CTX_KEY, nothing)
+    task_local_storage(_CTX_KEY, ctx)
+    try
+        return f()
+    finally
+        if prev === nothing
+            delete!(task_local_storage(), _CTX_KEY)
+        else
+            task_local_storage(_CTX_KEY, prev)
+        end
+    end
 end
 
 """
@@ -227,25 +332,78 @@ function get_active_project(; required::Bool = false)
 end
 
 """
+    set_active_scope!(scope::AbstractString) -> String
+
+Set the process-global default API scope (e.g. `"user"` or `"org_admin"`).
+"""
+function set_active_scope!(scope::AbstractString)::String
+    _GLOBAL_CONTEXT.scope = String(scope)
+    return _GLOBAL_CONTEXT.scope
+end
+
+"""
+    get_active_scope() -> String
+
+Return the active API scope from the current task-local context or global
+default.
+"""
+function get_active_scope()::String
+    return _current_context().scope
+end
+
+"""
+    set_target_region!(region)
+
+Set the process-global default target region (e.g. `"us"`, `"sg"`, or
+`nothing`).
+"""
+function set_target_region!(
+            region::Union{AbstractString,Symbol,Nothing}
+        )
+    _GLOBAL_CONTEXT.target_region = region === nothing ? nothing : String(region)
+    return _GLOBAL_CONTEXT.target_region
+end
+
+"""
+    get_target_region() -> Union{String,Nothing}
+
+Return the active target region from the current task-local context or global
+default.
+"""
+function get_target_region()::Union{String,Nothing}
+    return _current_context().target_region
+end
+
+"""
+    get_active_batch_id() -> Union{UUID,Nothing}
+
+Return the active batch UUID from the current task-local context, or `nothing`
+if no [`with_batch`](@ref) session is active.
+"""
+function get_active_batch_id()::Union{UUID,Nothing}
+    return _current_context().batch_id
+end
+
+"""
+    get_active_max_batch_cost() -> Union{Float64,Nothing}
+
+Return the active `max_batch_cost` from the current task-local context, or
+`nothing` if unset.
+"""
+function get_active_max_batch_cost()::Union{Float64,Nothing}
+    return _current_context().max_batch_cost
+end
+
+"""
     with_project(f::Function, project)
 
 Run `f()` with `project` set as the task-local active project (safe for
 concurrent Julia tasks and HPC loops).
 """
 function with_project(f::Function, project)
-    prev = get(task_local_storage(), _CTX_KEY, nothing)
     ctx = _copy_context(_current_context())
     ctx.active_project = project
-    task_local_storage(_CTX_KEY, ctx)
-    try
-        return f()
-    finally
-        if prev === nothing
-            delete!(task_local_storage(), _CTX_KEY)
-        else
-            task_local_storage(_CTX_KEY, prev)
-        end
-    end
+    return _run_with_context(f, ctx)
 end
 
 """
@@ -255,21 +413,110 @@ Run `f()` with `properties` merged into the task-local metadata properties sent
 on created projects, HUGR uploads, and jobs.
 """
 function with_properties(f::Function, properties::AbstractDict)
-    prev = get(task_local_storage(), _CTX_KEY, nothing)
     ctx = _copy_context(_current_context())
     for (k, v) in properties
         ctx.properties[String(k)] = v
     end
-    task_local_storage(_CTX_KEY, ctx)
-    try
-        return f()
-    finally
-        if prev === nothing
-            delete!(task_local_storage(), _CTX_KEY)
-        else
-            task_local_storage(_CTX_KEY, prev)
+    return _run_with_context(f, ctx)
+end
+
+"""
+    with_scope(f::Function, scope::AbstractString)
+
+Run `f()` with `scope` set as the task-local Nexus API scope (e.g. `"user"` or
+`"org_admin"`).
+"""
+function with_scope(f::Function, scope::AbstractString)
+    ctx = _copy_context(_current_context())
+    ctx.scope = String(scope)
+    return _run_with_context(f, ctx)
+end
+
+"""
+    with_target_region(f::Function, target_region)
+
+Run `f()` with `target_region` set as the task-local default region override
+for submitted jobs.
+"""
+function with_target_region(
+            f::Function, target_region::Union{AbstractString,Symbol,Nothing}
+        )
+    ctx = _copy_context(_current_context())
+    ctx.target_region = target_region === nothing ?
+        nothing : String(target_region)
+    return _run_with_context(f, ctx)
+end
+
+"""
+    with_context(
+        f::Function;
+        project = missing, properties = missing, scope = missing,
+        target_region = missing, batch_id = missing, max_batch_cost = missing
+    )
+
+Run `f()` with one or more task-local context fields overridden. Properties are
+merged onto the enclosing context; all other non-`missing` fields replace the
+corresponding value for the duration of `f()`.
+"""
+function with_context(
+            f::Function;
+            project                                             = missing,
+            properties::Union{AbstractDict,Missing}             = missing,
+            scope::Union{AbstractString,Missing}                = missing,
+            target_region::Union{AbstractString,Symbol,Nothing,Missing} = missing,
+            batch_id::Union{UUID,AbstractString,Nothing,Missing}        = missing,
+            max_batch_cost::Union{Real,Nothing,Missing}         = missing
+        )
+    ctx = _copy_context(_current_context())
+    if project !== missing
+        ctx.active_project = project
+    end
+    if properties !== missing
+        for (k, v) in properties
+            ctx.properties[String(k)] = v
         end
     end
+    if scope !== missing
+        ctx.scope = String(scope)
+    end
+    if target_region !== missing
+        ctx.target_region = target_region === nothing ?
+            nothing : String(target_region)
+    end
+    if batch_id !== missing
+        ctx.batch_id = batch_id === nothing ? nothing :
+            (batch_id isa UUID ? batch_id : UUID(String(batch_id)))
+    end
+    if max_batch_cost !== missing
+        ctx.max_batch_cost = max_batch_cost === nothing ?
+            nothing : Float64(max_batch_cost)
+    end
+    return _run_with_context(f, ctx)
+end
+
+"""
+    with_batch(f::Function; batch_id = nothing, max_batch_cost = nothing)
+
+Run `f` inside a task-local hardware batching session. Generates a fresh batch
+UUID when `batch_id === nothing`, automatically enables `attempt_batching` and
+attaches `batch_id` / `max_batch_cost` to `HeliosConfig` and `QuantinuumConfig`
+jobs submitted within the block that do not specify an explicit `batch_id`.
+
+Supports both `with_batch() do ... end` and `with_batch() do bid ... end`.
+"""
+function with_batch(
+            f::Function;
+            batch_id::Union{UUID,AbstractString,Nothing} = nothing,
+            max_batch_cost::Union{Real,Nothing}          = nothing
+        )
+    bid = batch_id === nothing ? uuid4() :
+        (batch_id isa UUID ? batch_id : UUID(String(batch_id)))
+    mbc = max_batch_cost === nothing ? nothing : Float64(max_batch_cost)
+    ctx = _copy_context(_current_context())
+    ctx.batch_id = bid
+    ctx.max_batch_cost = mbc
+    runner = () -> applicable(f, bid) ? f(bid) : f()
+    return _run_with_context(runner, ctx)
 end
 
 function _merge_properties(extra::Union{AbstractDict,Nothing})

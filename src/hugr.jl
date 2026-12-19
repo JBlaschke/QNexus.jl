@@ -40,8 +40,22 @@ function _validate_hugr_magic(bytes::Vector{UInt8})
     return bytes
 end
 
+function _merge_ref_properties(
+            existing::AbstractDict, extra::Union{AbstractDict,Nothing}
+        )::Dict{String,Any}
+    merged = _to_string_dict(existing)
+    for (k, v) in _merge_properties(extra)
+        merged[k] = v
+    end
+    return merged
+end
+
 """
-    upload_hugr(program; name, project = nothing, description = nothing, properties = nothing, validate_magic = true, client = default_client()) -> HUGRRef
+    upload_hugr(
+        program;
+        name, project = nothing, description = nothing, properties = nothing,
+        validate_magic = true, client = default_client()
+    ) -> HUGRRef
 
 Upload a HUGR envelope (bytes, magic-prefixed string, `.hugr` file path, or a
 `Guppy.HUGRPackage` / `Guppy.GuppyFunction` when `Guppy` is loaded) to Nexus
@@ -94,7 +108,12 @@ function upload_hugr(
 end
 
 """
-    list_hugrs(; project = nothing, name_like = nothing, name_exact = nothing, properties = nothing, sort = ["-timestamps.created"], page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{HUGRRef}
+    list_hugrs(;
+        project = nothing, name_like = nothing, name_exact = nothing,
+        properties = nothing, sort = ["-timestamps.created"],
+        page_number = nothing, page_size = 50, all_pages = true,
+        scope = nothing, client = default_client()
+    ) -> Vector{HUGRRef}
 
 List HUGR programs in Nexus matching the given filters (`GET /api/hugr/v1beta`).
 Defaults to newest-first ordering (`sort = ["-timestamps.created"]`).
@@ -167,7 +186,10 @@ function list_hugrs(;
 end
 
 """
-    get_hugr(; id = nothing, name = nothing, name_like = nothing, project = nothing, scope = nothing, client = default_client()) -> HUGRRef
+    get_hugr(;
+        id = nothing, name = nothing, name_like = nothing, project = nothing,
+        scope = nothing, client = default_client()
+    ) -> HUGRRef
 
 Fetch a single [`HUGRRef`](@ref) by UUID `id` or unique filter match.
 """
@@ -182,7 +204,8 @@ function get_hugr(;
     sc = _resolve_scope(scope)
     if id !== nothing
         resp = request_json(
-            client, "GET", "/api/hugr/v1beta/$id"; query = Dict("scope" => sc)
+            client, "GET", "/api/hugr/v1beta/$(_esc_seg(id))";
+            query = Dict("scope" => sc)
         )
         _handle_fetch_errors(resp)
         parsed = _json_body(resp)
@@ -222,7 +245,7 @@ function download_hugr_bytes(
         )::Vector{UInt8}
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "GET", "/api/hugr/v1beta/$(ref.id)";
+        client, "GET", "/api/hugr/v1beta/$(_esc_seg(ref.id))";
         query = Dict("scope" => sc)
     )
     _handle_fetch_errors(resp)
@@ -232,9 +255,15 @@ function download_hugr_bytes(
 end
 
 """
-    update_hugr(ref::HUGRRef; name = nothing, description = nothing, properties = nothing, client = default_client()) -> HUGRRef
+    update_hugr(
+        ref::HUGRRef;
+        name = nothing, description = nothing, properties = nothing,
+        client = default_client()
+    ) -> HUGRRef
 
-Update annotations on an existing [`HUGRRef`](@ref) via `PATCH /api/hugr/v1beta/{id}`.
+Update annotations on an existing [`HUGRRef`](@ref) via
+`PATCH /api/hugr/v1beta/{id}`. Existing properties on `ref` are preserved and
+merged with task-local and explicitly passed `properties`.
 """
 function update_hugr(
             ref::HUGRRef;
@@ -244,7 +273,9 @@ function update_hugr(
             client::NexusClient = default_client()
         )::HUGRRef
     attrs = Dict{String,Any}(
-        "properties" => _merge_properties(properties)
+        "properties" => _merge_ref_properties(
+            ref.annotations.properties, properties
+        )
     )
     if name !== nothing
         attrs["name"] = String(name)
@@ -260,7 +291,7 @@ function update_hugr(
         )
     )
     resp = request_json(
-        client, "PATCH", "/api/hugr/v1beta/$(ref.id)"; body = payload
+        client, "PATCH", "/api/hugr/v1beta/$(_esc_seg(ref.id))"; body = payload
     )
     if resp.status != 200
         throw(ResourceUpdateFailed(_body_text(resp), resp.status))
@@ -273,10 +304,15 @@ function update_hugr(
 end
 
 """
-    estimate_cost(programs, n_shots; project = nothing, system_name = "Helios-1", timeout = nothing, target_region = nothing, client = default_client()) -> Vector{Tuple{Float64,Float64}}
+    estimate_cost(
+        programs, n_shots;
+        project = nothing, system_name = "Helios-1", timeout = nothing,
+        target_region = nothing, poll_interval = 1.0, client = default_client()
+    ) -> Vector{Tuple{Float64,Float64}}
 
 Run a syntax-checker costing job on `"\$(system_name)SC"` and return `(cost,
-confidence)` tuples for each program item.
+confidence)` tuples for each program item. Local HUGR bytes, `.hugr` file
+paths, and `Guppy.jl` objects are uploaded automatically.
 """
 function estimate_cost(
             programs, n_shots;
@@ -287,13 +323,29 @@ function estimate_cost(
             poll_interval::Real                        = 1.0,
             client::NexusClient = default_client()
         )::Vector{Tuple{Float64,Float64}}
+    proj = _resolve_project(project)
+    is_batch = programs isa AbstractVector &&
+        !(programs isa AbstractVector{UInt8})
+    raw_list = is_batch ? collect(programs) : [programs]
+    refs = HUGRRef[
+        _ensure_uploaded_ref(
+            raw_list[i],
+            is_batch ? "cost_estimate_$i" : "cost_estimate",
+            proj;
+            client = client
+        )
+        for i in eachindex(raw_list)
+    ]
     job = start_execute_job(
-        programs, n_shots, HeliosConfig(; system_name = "$(system_name)SC");
+        refs, n_shots, HeliosConfig(; system_name = "$(system_name)SC");
         name          = "HUGR cost confidence estimation job",
-        project       = project,
+        project       = proj,
         target_region = target_region,
         client        = client
     )
-    wait_for(job; timeout = timeout, initial_interval = poll_interval, client = client)
+    wait_for(
+        job;
+        timeout = timeout, initial_interval = poll_interval, client = client
+    )
     return job_cost_confidence(job; client = client)
 end

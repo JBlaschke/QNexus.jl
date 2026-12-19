@@ -91,7 +91,7 @@ function device_status(
             client::NexusClient = default_client()
         )::String
     resp = request_json(
-        client, "GET", "/api/machines/v1beta/$device_name/status"
+        client, "GET", "/api/machines/v1beta/$(_esc_seg(device_name))/status"
     )
     if resp.status != 200
         throw(ResourceFetchFailed(_body_text(resp), resp.status))

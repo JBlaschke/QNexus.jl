@@ -53,6 +53,48 @@ module hugr
 end
 
 """
+    QNexus.circuits
+
+Namespace mirroring Python `qnexus.circuits`.
+"""
+module circuits
+    import ..QNexus
+    const upload   = QNexus.upload_circuit
+    const get_all  = QNexus.list_circuits
+    const get      = QNexus.get_circuit
+    const download = QNexus.download_circuit
+    const update   = QNexus.update_circuit
+end
+
+"""
+    QNexus.wasm_modules
+
+Namespace mirroring Python `qnexus.wasm_modules`.
+"""
+module wasm_modules
+    import ..QNexus
+    const upload         = QNexus.upload_wasm
+    const get_all        = QNexus.list_wasm_modules
+    const get            = QNexus.get_wasm_module
+    const download_bytes = QNexus.download_wasm_bytes
+    const update         = QNexus.update_wasm_module
+end
+
+"""
+    QNexus.gpu_decoder_configs
+
+Namespace mirroring Python `qnexus.gpu_decoder_configs`.
+"""
+module gpu_decoder_configs
+    import ..QNexus
+    const upload   = QNexus.upload_gpu_decoder_config
+    const get_all  = QNexus.list_gpu_decoder_configs
+    const get      = QNexus.get_gpu_decoder_config
+    const download = QNexus.download_gpu_decoder_config
+    const update   = QNexus.update_gpu_decoder_config
+end
+
+"""
     QNexus.jobs
 
 Namespace mirroring Python `qnexus.jobs`.
@@ -70,7 +112,12 @@ module jobs
     const cost              = QNexus.job_cost
     const cost_confidence   = QNexus.job_cost_confidence
     const execute           = QNexus.execute
+    const execute_async     = QNexus.execute_async
+    const stream_results    = QNexus.stream_results
     const start_execute_job = QNexus.start_execute_job
+    const start_compile_job = QNexus.start_compile_job
+    const compile           = QNexus.compile_circuit
+    const resume            = QNexus.resume_job
 end
 
 """
@@ -91,5 +138,9 @@ Namespace mirroring Python `qnexus.context`.
 """
 module context
     using ..QNexus: set_active_project!, get_active_project,
-        with_project, with_properties, with_client
+        set_active_scope!, get_active_scope,
+        set_target_region!, get_target_region,
+        get_active_batch_id, get_active_max_batch_cost,
+        with_project, with_properties, with_scope,
+        with_target_region, with_context, with_batch, with_client
 end

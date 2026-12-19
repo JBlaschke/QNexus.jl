@@ -1,8 +1,9 @@
 # Tabular conversion (`to_row`, `to_table`, `df`) and Jupyter HTML rendering
 
 const NexusRecord = Union{
-    Device, ProjectRef, HUGRRef, ExecuteJobRef, CompileJobRef,
-    ExecutionResultRef, IncompleteJobItemRef, JobStatus
+    Device, ProjectRef, HUGRRef, CircuitRef, WasmModuleRef,
+    GPUDecoderConfigRef, ExecuteJobRef, CompileJobRef,
+    ExecutionResultRef, CompilationResultRef, IncompleteJobItemRef, JobStatus
 }
 
 _columns_for(::Type{Device}) = [:device_name, :backend_name, :nexus_hosted]
@@ -10,6 +11,15 @@ _columns_for(::Type{ProjectRef}) = [
     :name, :description, :id, :archived, :created, :modified
 ]
 _columns_for(::Type{HUGRRef}) = [
+    :name, :description, :id, :project, :created, :modified
+]
+_columns_for(::Type{CircuitRef}) = [
+    :name, :description, :id, :project, :created, :modified
+]
+_columns_for(::Type{WasmModuleRef}) = [
+    :name, :description, :id, :project, :created, :modified
+]
+_columns_for(::Type{GPUDecoderConfigRef}) = [
     :name, :description, :id, :project, :created, :modified
 ]
 _columns_for(::Type{ExecuteJobRef}) = [
@@ -23,6 +33,9 @@ _columns_for(::Type{Union{ExecuteJobRef,CompileJobRef}}) = [
 ]
 _columns_for(::Type{ExecutionResultRef}) = [
     :id, :result_type, :status, :cost, :job_item_id, :project
+]
+_columns_for(::Type{CompilationResultRef}) = [
+    :id, :program_id, :compiled_circuit_id, :status, :project
 ]
 _columns_for(::Type{IncompleteJobItemRef}) = [
     :program_id, :program_type, :status, :message, :job_item_id, :project
@@ -68,6 +81,39 @@ function to_row(h::HUGRRef)
     )
 end
 
+function to_row(c::CircuitRef)
+    return (
+        name        = c.annotations.name,
+        description = c.annotations.description,
+        id          = c.id,
+        project     = c.project.annotations.name,
+        created     = c.annotations.created,
+        modified    = c.annotations.modified
+    )
+end
+
+function to_row(w::WasmModuleRef)
+    return (
+        name        = w.annotations.name,
+        description = w.annotations.description,
+        id          = w.id,
+        project     = w.project.annotations.name,
+        created     = w.annotations.created,
+        modified    = w.annotations.modified
+    )
+end
+
+function to_row(g::GPUDecoderConfigRef)
+    return (
+        name        = g.annotations.name,
+        description = g.annotations.description,
+        id          = g.id,
+        project     = g.project.annotations.name,
+        created     = g.annotations.created,
+        modified    = g.annotations.modified
+    )
+end
+
 function to_row(j::ExecuteJobRef)
     return (
         name     = j.annotations.name,
@@ -102,6 +148,16 @@ function to_row(r::ExecutionResultRef)
         cost        = r.cost,
         job_item_id = r.job_item_id,
         project     = r.project.annotations.name
+    )
+end
+
+function to_row(r::CompilationResultRef)
+    return (
+        id                  = r.id,
+        program_id          = r.program_id,
+        compiled_circuit_id = r.compiled_circuit_id,
+        status              = r.last_status_detail.status,
+        project             = r.project.annotations.name
     )
 end
 
@@ -174,6 +230,22 @@ end
 
 _fmt_cell(v) = v === nothing ? "" : string(v)
 
+function _fmt_plain_cell(v; max_width::Int = 80)::String
+    s = _fmt_cell(v)
+    s = replace(s, "\r\n" => " ", "\r" => " ", "\n" => " ", "\t" => " ")
+    textwidth(s) <= max_width && return s
+    buf = IOBuffer()
+    w = 0
+    for ch in s
+        cw = textwidth(ch)
+        w + cw > max_width - 1 && break
+        print(buf, ch)
+        w += cw
+    end
+    print(buf, "…")
+    return String(take!(buf))
+end
+
 function _html_escape(s::AbstractString)
     out = replace(s, "&" => "&amp;")
     out = replace(out, "<" => "&lt;")
@@ -190,13 +262,13 @@ function Base.show(io::IO, ::MIME"text/plain", t::NexusTable)
         return
     end
     headers = [string(c) for c in cols]
-    widths = [length(h) for h in headers]
+    widths = [textwidth(h) for h in headers]
     formatted = Vector{Vector{String}}(undef, length(rows))
     for (i, r) in enumerate(rows)
-        cells = [_fmt_cell(getproperty(r, c)) for c in cols]
+        cells = [_fmt_plain_cell(getproperty(r, c)) for c in cols]
         formatted[i] = cells
         for j in eachindex(cols)
-            widths[j] = max(widths[j], length(cells[j]))
+            widths[j] = max(widths[j], textwidth(cells[j]))
         end
     end
     println(

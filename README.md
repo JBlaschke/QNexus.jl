@@ -12,16 +12,18 @@ Pairs natively with [`Guppy.jl`](https://github.com/JBlaschke/Guppy.jl) via the 
 
 ## Features
 
-- **Python-Free Nexus Client**: Talks directly to Quantinuum Nexus REST endpoints (`/auth/*`, `/api/projects/v1beta2`, `/api/hugr/v1beta2`, `/api/hugr/v1beta`, `/api/jobs/v1beta3`, `/api/qsys_results/v1beta2/partial/{id}`, `/api/v5/available_devices`, `/api/machines/v1beta/{device}/status`).
-- **HPC-Friendly Authentication**:
-  - `login_with_token(refresh_token)` — in-memory cookie refresh, never touches `~/.qnx/auth/`.
-  - `login()` — OAuth device-authorization flow (compatible with `~/.qnx/auth/{id.json,token.json}` from Python `qnx login`).
+- **Python-Free Nexus Client**: Talks directly to Quantinuum Nexus REST endpoints (`/auth/*`, `/api/projects/v1beta2`, `/api/hugr/v1beta2`, `/api/hugr/v1beta`, `/api/circuits/v1beta2`, `/api/wasm/v1beta2`, `/api/gpu_decoder_configs/v1beta`, `/api/jobs/v1beta3`, `/api/qsys_results/v1beta2/partial/{id}`, `/api/v5/available_devices`, `/api/machines/v1beta/{device}/status`).
+- **HPC-Friendly Authentication & Resilience**:
+  - `login_with_token(refresh_token)` — strictly in-memory cookie refresh, never touches `~/.qnx/auth/` even on subsequent `401` refreshes.
+  - `login()` — OAuth device-authorization flow (RFC 8628 `slow_down`/`429` handling, atomic `0600` token writes compatible with `~/.qnx/auth/{id.json,token.json}`).
   - `login_with_credentials(email, password; mfa_code)` — direct login with MFA challenge support.
-  - Thread-safe automatic `401` token refresh and single retry.
-- **Task-Local Scoping**: `with_client`, `with_project`, and `with_properties` isolate concurrent Julia tasks in hybrid quantum–HPC loops.
+  - Deduplicated thread-safe `401` token refresh and bounded exponential-backoff retries with `Retry-After` on transient HTTP/network failures.
+- **Task-Local Scoping & Batching**: `with_client`, `with_project`, `with_properties`, `with_scope`, `with_target_region`, `with_context`, and `with_batch` isolate concurrent Julia tasks and hardware batch sessions in hybrid quantum–HPC loops.
+- **Checkpointing, Async & Streaming**: `save_job_ref` / `load_job_ref` / `save_job_manifest` / `load_job_manifest` / `resume_job` survive Slurm walltimes; `execute_async` preserves task-local context; `stream_results` yields completed batch items incrementally over a `Channel`.
+- **Circuits, WASM & GPU Decoders**: Upload/manage TKET circuits (`start_compile_job`, `compile_circuit`), WebAssembly modules (`upload_wasm`), and GPU decoder configs (`upload_gpu_decoder_config`).
 - **Typed Backend Configs**: `HeliosConfig`, `HeliosEmulatorConfig`, `QuantinuumConfig`, `SeleneConfig`, `SelenePlusConfig`, `StatevectorSimulator`, `StabilizerSimulator`, `MatrixProductStateSimulator`, `QSystemErrorModel`, `DepolarizingErrorModel`, `NoErrorModel`, and `CustomBackendConfig`.
-- **Chunked `QsysResult` Retrieval & Analysis**: Automatic multi-chunk fetching plus `counts`, `bitstring_counts`, `z_expectation`, `mean_result`, `to_register_bits`, and `register_counts`.
-- **First-Class `Guppy.jl` Extension**: When both `Guppy` and `QNexus` are loaded, `upload_hugr` and `execute` accept `Guppy.HUGRPackage` and `@guppy` functions directly.
+- **Chunked `QsysResult` Retrieval, Statistics & Tables**: Automatic multi-chunk fetching plus `filter_shots`, `counts`, `bitstring_counts`, `z_expectation`, `z_expectation_stderr`, `mean_result`, `mean_result_stderr`, `pauli_expectation`, `to_register_bits`, `register_counts`, and `Tables.jl` / `DataFrames.jl` extensions (`QNexusTablesExt`, `QNexusDataFramesExt`).
+- **First-Class `Guppy.jl` Extension**: When both `Guppy` and `QNexus` are loaded, `upload_hugr`, `estimate_cost`, and `execute` accept `Guppy.HUGRPackage` and `@guppy` functions directly.
 
 ---
 
@@ -69,6 +71,13 @@ qnx.devices.get_all() |> qnx.df
 ```
 
 ---
+
+Run the offline mock example using the dedicated `examples/` environment:
+
+```bash
+julia --project=examples -e 'using Pkg; Pkg.develop(PackageSpec(path = pwd())); Pkg.instantiate()'
+julia --project=examples examples/01_guppy_to_helios.jl --mock
+```
 
 ## Running Tests
 

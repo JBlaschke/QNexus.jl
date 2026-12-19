@@ -18,8 +18,9 @@ function _store_tokens!(
             client::NexusClient, oat::AbstractString, id::AbstractString
         )
     lock(client.lock) do
-        client.refresh_token = String(oat)
-        client.access_token  = String(id)
+        client.refresh_token    = String(oat)
+        client.access_token     = String(id)
+        client.in_memory_tokens = false
     end
     _write_token(client.config, "refresh_token", oat)
     _write_token(client.config, "access_token", id)
@@ -47,7 +48,7 @@ function _open_url_in_browser(url::AbstractString)
                 `xdg-open $url`; stdout = devnull, stderr = devnull
             )))
         elseif Sys.iswindows()
-            run(detach(`cmd /c start "" $url`))
+            run(detach(`rundll32 url.dll,FileProtocolHandler $url`))
         end
     catch
         # Headless/HPC node: caller prints the verification URI
@@ -110,7 +111,10 @@ function is_logged_in(; client::NexusClient = default_client())::Bool
 end
 
 """
-    login(; force = false, region = nothing, open_browser = true, poll_fn = sleep, client = default_client())
+    login(;
+        force = false, region = nothing, open_browser = true,
+        poll_fn = sleep, client = default_client()
+    )
 
 Authenticate with Quantinuum Nexus using the OAuth device-authorization flow
 (`/auth/device/device_authorization` and `/auth/device/token`). Compatible with
@@ -168,11 +172,16 @@ function login(;
         )
         if tok_resp.status == 400
             err_body = _json_body(tok_resp)
-            if err_body isa AbstractDict &&
-               get(err_body, "error", nothing) == "AUTHORIZATION_PENDING"
+            err_code = err_body isa AbstractDict ?
+                uppercase(string(get(err_body, "error", ""))) : ""
+            if err_code == "AUTHORIZATION_PENDING"
+                continue
+            elseif err_code == "SLOW_DOWN"
+                interval += 5.0
                 continue
             end
         elseif tok_resp.status == 429
+            interval += 5.0
             continue
         end
         _auth_response_check(tok_resp, "device token exchange")
@@ -205,7 +214,10 @@ function login(;
 end
 
 """
-    login_with_credentials(email, password; mfa_code = nothing, mfa_callback = nothing, client = default_client())
+    login_with_credentials(
+        email, password;
+        mfa_code = nothing, mfa_callback = nothing, client = default_client()
+    )
 
 Authenticate directly with `email` and `password` via `POST /auth/login`.
 Supports MFA challenges via `mfa_code` or a zero-argument `mfa_callback`.
@@ -269,8 +281,9 @@ function login_with_token(
             client::NexusClient = default_client()
         )
     lock(client.lock) do
-        client.refresh_token = String(refresh_token)
-        client.access_token  = nothing
+        client.refresh_token    = String(refresh_token)
+        client.access_token     = nothing
+        client.in_memory_tokens = true
     end
     url = _build_url(client.config, "/auth/tokens/refresh", nothing)
     headers = Pair{String,String}[
@@ -285,9 +298,19 @@ function login_with_token(
             "Token refresh failed (HTTP $(resp.status)): $(_body_text(resp))"
         ))
     end
-    new_id = _extract_cookie(resp.headers, "myqos_id")
+    new_id  = _extract_cookie(resp.headers, "myqos_id")
+    new_oat = _extract_cookie(resp.headers, "myqos_oat")
+    if new_id === nothing || isempty(new_id)
+        throw(AuthenticationError(
+            "Authorization cookie (`myqos_id`) missing from token refresh " *
+            "response."
+        ))
+    end
     lock(client.lock) do
         client.access_token = new_id
+        if new_oat !== nothing && !isempty(new_oat)
+            client.refresh_token = new_oat
+        end
     end
     return nothing
 end
@@ -296,14 +319,20 @@ end
     logout(; client = default_client())
 
 Clear in-memory authentication cookies and remove stored token files (when
-`store_tokens = true`).
+`store_tokens = true` and the session was not started via
+[`login_with_token`](@ref)).
 """
 function logout(; client::NexusClient = default_client())
-    lock(client.lock) do
-        client.access_token  = nothing
-        client.refresh_token = nothing
+    persist = lock(client.lock) do
+        p = _should_persist_tokens(client)
+        client.access_token     = nothing
+        client.refresh_token    = nothing
+        client.in_memory_tokens = false
+        p
     end
-    _remove_token(client.config, "access_token")
-    _remove_token(client.config, "refresh_token")
+    if persist
+        _remove_token(client.config, "access_token")
+        _remove_token(client.config, "refresh_token")
+    end
     return nothing
 end

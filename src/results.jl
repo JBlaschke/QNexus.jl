@@ -83,7 +83,7 @@ supporting both vector tags (`"bits" => [1, 0]`) and indexed tags
 """
 function to_register_bits(shot::QsysShot)::Dict{String,String}
     bits_map = Dict{String,Vector{Char}}()
-    for (tag, val) in as_dict(shot)
+    for (tag, val) in shot.entries
         m = match(_REG_INDEX_PATTERN, tag)
         if m !== nothing
             reg_name = String(m.captures[1])
@@ -174,7 +174,10 @@ function _extract_backend_snapshot(included)
 end
 
 """
-    fetch_qsys_result(id; version = RESULT_DEFAULT, scope = nothing, client = default_client()) -> QsysResult
+    fetch_qsys_result(
+        id;
+        version = RESULT_DEFAULT, scope = nothing, client = default_client()
+    ) -> QsysResult
 
 Download all chunks of a Qsys execution result from
 `GET /api/qsys_results/v1beta2/partial/{id}`, looping `chunk_number = 0, 1, ...`
@@ -193,8 +196,9 @@ function fetch_qsys_result(
         "chunk_number" => chunk,
         "scope"        => sc
     )
+    esc_id = _esc_seg(id)
     resp = request_json(
-        client, "GET", "/api/qsys_results/v1beta2/partial/$id";
+        client, "GET", "/api/qsys_results/v1beta2/partial/$esc_id";
         query = params
     )
     _handle_fetch_errors(resp)
@@ -217,7 +221,7 @@ function fetch_qsys_result(
         chunk += 1
         params["chunk_number"] = chunk
         part = request_json(
-            client, "GET", "/api/qsys_results/v1beta2/partial/$id";
+            client, "GET", "/api/qsys_results/v1beta2/partial/$esc_id";
             query = params
         )
         if part.status == 404
@@ -301,18 +305,88 @@ function register_counts(res::QsysResult)::Dict{String,Dict{String,Int}}
     return out
 end
 
+function _sample_mean_stderr(vals::Vector{Float64})::Tuple{Float64,Float64}
+    n = length(vals)
+    n == 0 && return (0.0, 0.0)
+    mu = sum(vals) / n
+    n == 1 && return (mu, 0.0)
+    ss = sum((x - mu)^2 for x in vals)
+    return (mu, sqrt(ss / (n * (n - 1))))
+end
+
+function _z_parity(v)::Float64
+    if v isa AbstractVector
+        return isodd(count(x -> _cast_bit_char(x) == '1', v)) ? -1.0 : 1.0
+    end
+    return _cast_bit_char(v) == '1' ? -1.0 : 1.0
+end
+
+function _push_tag_values!(
+            out::Vector, shot::QsysShot, tag::AbstractString,
+            convert_fn, last_only::Bool
+        )
+    if last_only
+        found = false
+        last_val = nothing
+        for (k, v) in shot.entries
+            if k == tag
+                found = true
+                last_val = v
+            end
+        end
+        found && push!(out, convert_fn(last_val))
+    else
+        for (k, v) in shot.entries
+            if k == tag
+                push!(out, convert_fn(v))
+            end
+        end
+    end
+    return out
+end
+
 """
-    counts(res::QsysResult, tag::AbstractString) -> Dict{Any,Int}
+    filter_shots(pred::Function, res::QsysResult) -> QsysResult
+
+Return a new [`QsysResult`](@ref) containing only shots for which
+`pred(shot)` returns `true` (useful for post-selection and syndrome filtering).
+Preserves result metadata.
+"""
+function filter_shots(pred::Function, res::QsysResult)::QsysResult
+    kept = QsysShot[s for s in res.shots if pred(s)]
+    return QsysResult(
+        kept,
+        res.result_id,
+        res.program_id,
+        res.compiler_name,
+        res.compiler_version,
+        res.backend_info
+    )
+end
+
+"""
+    counts(res::QsysResult, tag::AbstractString; last_only = false) -> Dict{Any,Int}
     counts(res::QsysResult) -> Dict{Vector{Pair{String,Any}},Int}
 
 Tabulate outcome frequencies for a specific result `tag` or full shot tuples.
+When `last_only = true`, only the final occurrence of `tag` per shot is counted.
 """
-function counts(res::QsysResult, tag::AbstractString)::Dict{Any,Int}
+function counts(
+            res::QsysResult, tag::AbstractString; last_only::Bool = false
+        )::Dict{Any,Int}
     hist = Dict{Any,Int}()
     for shot in res.shots
-        for (k, v) in shot.entries
-            if k == tag
+        if last_only
+            d = as_dict(shot)
+            if haskey(d, tag)
+                v = d[tag]
                 hist[v] = get(hist, v, 0) + 1
+            end
+        else
+            for (k, v) in shot.entries
+                if k == tag
+                    hist[v] = get(hist, v, 0) + 1
+                end
             end
         end
     end
@@ -328,19 +402,35 @@ function counts(res::QsysResult)::Dict{Vector{Pair{String,Any}},Int}
 end
 
 """
-    bitstring_counts(res::QsysResult, tags::AbstractVector{<:AbstractString}) -> Dict{String,Int}
+    bitstring_counts(
+        res::QsysResult, tags::AbstractVector{<:AbstractString};
+        skip_missing = true
+    ) -> Dict{String,Int}
     bitstring_counts(res::QsysResult, tag::AbstractString) -> Dict{String,Int}
 
 Format boolean / `0`/`1` outcomes across `tags` (or a single vector-valued
-`tag`) as `"010..."` bitstring histograms.
+`tag`) as `"010..."` bitstring histograms. When `skip_missing = true`
+(default), shots missing any requested tag are skipped; set
+`skip_missing = false` to raise `ArgumentError` instead.
 """
 function bitstring_counts(
-            res::QsysResult, tags::AbstractVector{<:AbstractString}
+            res::QsysResult, tags::AbstractVector{<:AbstractString};
+            skip_missing::Bool = true
         )::Dict{String,Int}
     hist = Dict{String,Int}()
+    str_tags = String[String(t) for t in tags]
     for shot in res.shots
         d = as_dict(shot)
-        chars = Char[_cast_bit_char(d[String(t)]) for t in tags]
+        missing_tag = findfirst(t -> !haskey(d, t), str_tags)
+        if missing_tag !== nothing
+            if skip_missing
+                continue
+            end
+            throw(ArgumentError(
+                "Shot is missing requested tag $(repr(str_tags[missing_tag]))."
+            ))
+        end
+        chars = Char[_cast_bit_char(d[t]) for t in str_tags]
         bs = String(chars)
         hist[bs] = get(hist, bs, 0) + 1
     end
@@ -367,49 +457,114 @@ function bitstring_counts(
 end
 
 """
-    z_expectation(res::QsysResult, tag::AbstractString) -> Float64
+    z_expectation(
+        res::QsysResult, tag::AbstractString; last_only = false
+    ) -> Float64
 
 Estimate the Pauli-Z (or multi-qubit Z⊗⋯⊗Z parity) expectation value in
 `[-1, +1]` from a `Bool`, `0`/`1`, or vector result tag (`0`/`false` → `+1`,
-`1`/`true` → `-1`).
+`1`/`true` → `-1`). When `last_only = true`, uses only the final emission of
+`tag` per shot.
 """
-function z_expectation(res::QsysResult, tag::AbstractString)::Float64
-    total = 0.0
-    n = 0
-    for shot in res.shots
-        for (k, v) in shot.entries
-            if k == tag
-                parity = if v isa AbstractVector
-                    isodd(count(x -> _cast_bit_char(x) == '1', v)) ? -1.0 : 1.0
-                else
-                    _cast_bit_char(v) == '1' ? -1.0 : 1.0
-                end
-                total += parity
-                n += 1
-            end
-        end
-    end
-    n == 0 && return 0.0
-    return total / n
+function z_expectation(
+            res::QsysResult, tag::AbstractString; last_only::Bool = false
+        )::Float64
+    return z_expectation_stderr(res, tag; last_only = last_only)[1]
 end
 
 """
-    mean_result(res::QsysResult, tag::AbstractString) -> Float64
+    z_expectation_stderr(
+        res::QsysResult, tag::AbstractString; last_only = false
+    ) -> Tuple{Float64,Float64}
+
+Estimate `(mean, stderr)` for the Pauli-Z (or multi-qubit Z⊗⋯⊗Z parity)
+expectation value recorded under `tag`. Returns `(0.0, 0.0)` when no matching
+entries exist and `(mean, 0.0)` for a single sample.
+"""
+function z_expectation_stderr(
+            res::QsysResult, tag::AbstractString; last_only::Bool = false
+        )::Tuple{Float64,Float64}
+    vals = Float64[]
+    for shot in res.shots
+        _push_tag_values!(vals, shot, tag, _z_parity, last_only)
+    end
+    return _sample_mean_stderr(vals)
+end
+
+"""
+    mean_result(
+        res::QsysResult, tag::AbstractString; last_only = false
+    ) -> Float64
 
 Compute the sample mean of numeric (`Bool`, `Int`, `Float64`) outcomes recorded
-under `tag`.
+under `tag`. When `last_only = true`, uses only the final emission of `tag` per
+shot.
 """
-function mean_result(res::QsysResult, tag::AbstractString)::Float64
-    total = 0.0
-    n = 0
+function mean_result(
+            res::QsysResult, tag::AbstractString; last_only::Bool = false
+        )::Float64
+    return mean_result_stderr(res, tag; last_only = last_only)[1]
+end
+
+"""
+    mean_result_stderr(
+        res::QsysResult, tag::AbstractString; last_only = false
+    ) -> Tuple{Float64,Float64}
+
+Compute `(mean, stderr)` of numeric (`Bool`, `Int`, `Float64`) outcomes
+recorded under `tag`. Returns `(0.0, 0.0)` when no matching entries exist and
+`(mean, 0.0)` for a single sample.
+"""
+function mean_result_stderr(
+            res::QsysResult, tag::AbstractString; last_only::Bool = false
+        )::Tuple{Float64,Float64}
+    vals = Float64[]
     for shot in res.shots
-        for (k, v) in shot.entries
-            if k == tag
-                total += _as_bool_or_number(v)
-                n += 1
-            end
-        end
+        _push_tag_values!(vals, shot, tag, _as_bool_or_number, last_only)
     end
-    n == 0 && return 0.0
-    return total / n
+    return _sample_mean_stderr(vals)
+end
+
+"""
+    pauli_expectation(
+        terms::AbstractVector{<:Pair{<:Real,QsysResult}},
+        tag::AbstractString; last_only = false
+    ) -> Tuple{Float64,Float64}
+    pauli_expectation(
+        coeffs::AbstractVector{<:Real}, results::AbstractVector{QsysResult},
+        tag::AbstractString; last_only = false
+    ) -> Tuple{Float64,Float64}
+
+Compute `(energy, stderr)` for a linear combination of Pauli expectation values
+`∑ cₖ ⟨Pₖ⟩`, propagating independent shot standard errors in quadrature.
+"""
+function pauli_expectation(
+            coeffs::AbstractVector{<:Real},
+            results::AbstractVector{QsysResult},
+            tag::AbstractString;
+            last_only::Bool = false
+        )::Tuple{Float64,Float64}
+    length(coeffs) == length(results) || throw(ArgumentError(
+        "Length of coeffs ($(length(coeffs))) must equal length of results " *
+        "($(length(results)))."
+    ))
+    energy = 0.0
+    var_sum = 0.0
+    for (c, res) in zip(coeffs, results)
+        cf = Float64(c)
+        mu, se = z_expectation_stderr(res, tag; last_only = last_only)
+        energy += cf * mu
+        var_sum += (cf * se)^2
+    end
+    return (energy, sqrt(var_sum))
+end
+
+function pauli_expectation(
+            terms::AbstractVector{<:Pair{<:Real,QsysResult}},
+            tag::AbstractString;
+            last_only::Bool = false
+        )::Tuple{Float64,Float64}
+    coeffs = Float64[Float64(p.first) for p in terms]
+    results = QsysResult[p.second for p in terms]
+    return pauli_expectation(coeffs, results, tag; last_only = last_only)
 end
