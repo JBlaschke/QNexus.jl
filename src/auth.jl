@@ -14,6 +14,18 @@ function _auth_response_check(resp::RawResponse, description::AbstractString)
     end
 end
 
+function _store_tokens!(
+            client::NexusClient, oat::AbstractString, id::AbstractString
+        )
+    lock(client.lock) do
+        client.refresh_token = String(oat)
+        client.access_token  = String(id)
+    end
+    _write_token(client.config, "refresh_token", oat)
+    _write_token(client.config, "access_token", id)
+    return nothing
+end
+
 function _store_auth_cookies!(client::NexusClient, resp::RawResponse)
     oat = _extract_cookie(resp.headers, "myqos_oat")
     id  = _extract_cookie(resp.headers, "myqos_id")
@@ -23,21 +35,17 @@ function _store_auth_cookies!(client::NexusClient, resp::RawResponse)
             "response."
         ))
     end
-    lock(client.lock) do
-        client.refresh_token = oat
-        client.access_token  = id
-    end
-    _write_token(client.config, "refresh_token", oat)
-    _write_token(client.config, "access_token", id)
-    return nothing
+    return _store_tokens!(client, oat, id)
 end
 
 function _open_url_in_browser(url::AbstractString)
     try
         if Sys.isapple()
-            run(detach(`open $url`))
+            run(detach(pipeline(`open $url`; stdout = devnull, stderr = devnull)))
         elseif Sys.islinux()
-            run(detach(`xdg-open $url`))
+            run(detach(pipeline(
+                `xdg-open $url`; stdout = devnull, stderr = devnull
+            )))
         elseif Sys.iswindows()
             run(detach(`cmd /c start "" $url`))
         end
@@ -164,9 +172,33 @@ function login(;
                get(err_body, "error", nothing) == "AUTHORIZATION_PENDING"
                 continue
             end
+        elseif tok_resp.status == 429
+            continue
         end
         _auth_response_check(tok_resp, "device token exchange")
-        _store_auth_cookies!(client, tok_resp)
+        tok_body = _json_body(tok_resp)
+        oat = if tok_body isa AbstractDict &&
+                 haskey(tok_body, "refresh_token")
+            String(tok_body["refresh_token"])
+        else
+            _extract_cookie(tok_resp.headers, "myqos_oat")
+        end
+        id = if tok_body isa AbstractDict &&
+                haskey(tok_body, "access_token")
+            String(tok_body["access_token"])
+        else
+            _extract_cookie(tok_resp.headers, "myqos_id")
+        end
+        if oat === nothing || isempty(oat) || id === nothing || isempty(id)
+            throw(AuthenticationError(
+                "Authorization tokens (`refresh_token`, `access_token`) " *
+                "missing from device token response."
+            ))
+        end
+        _store_tokens!(client, oat, id)
+        if tok_body isa AbstractDict && haskey(tok_body, "email")
+            println("Successfully logged in as $(tok_body["email"]).")
+        end
         return nothing
     end
     throw(AuthenticationError("Device authorization timed out."))

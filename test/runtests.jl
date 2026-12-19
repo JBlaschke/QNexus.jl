@@ -269,13 +269,16 @@ end
                 pending_count[] += 1
                 if pending_count[] == 1
                     return json_resp(400, Dict("error" => "AUTHORIZATION_PENDING"))
+                elseif pending_count[] == 2
+                    return json_resp(429, Dict("error" => "TOO_MANY_REQUESTS"))
                 end
                 return json_resp(
-                    200, Dict("ok" => true);
-                    headers = [
-                        "Set-Cookie" => "myqos_oat=oat-dev; Path=/",
-                        "Set-Cookie" => "myqos_id=id-dev; Path=/"
-                    ]
+                    200,
+                    Dict(
+                        "refresh_token" => "oat-dev",
+                        "access_token"  => "id-dev",
+                        "email"         => "alice@test.com"
+                    )
                 )
             end
             return json_resp(404, Dict("error" => "not found"))
@@ -315,7 +318,7 @@ end
             "terms@test.com", "pw"; client = client
         )
 
-        # Device flow with AUTHORIZATION_PENDING -> 200
+        # Device flow with AUTHORIZATION_PENDING -> 429 -> 200 JSON tokens
         slept = Float64[]
         redirect_stdout(devnull) do
             login(;
@@ -325,7 +328,7 @@ end
                 client       = client
             )
         end
-        @test slept == [5.0, 5.0]
+        @test slept == [5.0, 5.0, 5.0]
         @test client.refresh_token == "oat-dev"
         @test client.access_token == "id-dev"
 
