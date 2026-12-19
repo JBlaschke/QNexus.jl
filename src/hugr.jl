@@ -94,15 +94,19 @@ function upload_hugr(
 end
 
 """
-    list_hugrs(; project = nothing, name_like = nothing, name_exact = nothing, properties = nothing, page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{HUGRRef}
+    list_hugrs(; project = nothing, name_like = nothing, name_exact = nothing, properties = nothing, sort = ["-timestamps.created"], page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{HUGRRef}
 
 List HUGR programs in Nexus matching the given filters (`GET /api/hugr/v1beta`).
+Defaults to newest-first ordering (`sort = ["-timestamps.created"]`).
 """
 function list_hugrs(;
             project::Union{ProjectRef,Nothing} = nothing,
             name_like::Union{AbstractString,Nothing} = nothing,
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
             properties::Union{AbstractDict,Nothing} = nothing,
+            sort::Union{AbstractVector{<:AbstractString},Nothing} = [
+                "-timestamps.created"
+            ],
             page_number::Union{Int,Nothing} = nothing,
             page_size::Int = 50,
             all_pages::Bool = true,
@@ -119,6 +123,9 @@ function list_hugrs(;
             "page[number]" => page,
             "page[size]"   => page_size
         ]
+        if sort !== nothing
+            push!(params, "sort" => [String(s) for s in sort])
+        end
         if proj !== nothing
             push!(params, "filter[project][id]" => string(proj.id))
         end

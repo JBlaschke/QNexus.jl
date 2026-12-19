@@ -18,7 +18,9 @@ function _project_query_params(;
             name_like::Union{AbstractString,Nothing} = nothing,
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
             is_archived::Union{Bool,Nothing} = false,
-            sort::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            sort::Union{AbstractVector{<:AbstractString},Nothing} = [
+                "-timestamps.created"
+            ],
             page_number::Union{Int,Nothing} = nothing,
             page_size::Int = 50,
             scope::AbstractString = "user"
@@ -56,7 +58,9 @@ function list_projects(;
             name_like::Union{AbstractString,Nothing} = nothing,
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
             is_archived::Union{Bool,Nothing} = false,
-            sort::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            sort::Union{AbstractVector{<:AbstractString},Nothing} = [
+                "-timestamps.created"
+            ],
             page_number::Union{Int,Nothing} = nothing,
             page_size::Int = 50,
             all_pages::Bool = true,

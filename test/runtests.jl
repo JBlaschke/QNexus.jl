@@ -869,4 +869,59 @@ end
         end
     end
 
+    @testset "Auto n_qubits & Default Sort" begin
+        proj_id = uuid4()
+        hugr_id = uuid4()
+        job_id  = uuid4()
+        proj = ProjectRef(proj_id, Annotations(; name = "p-auto"), nothing, false)
+        href = HUGRRef(hugr_id, Annotations(; name = "h-auto"), proj)
+        last_body = Ref{Any}(nothing)
+        seen_urls = String[]
+
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+        tr = (method, url, headers, body) -> begin
+            push!(seen_urls, url)
+            if method == "POST" && occursin("/api/jobs/v1beta3", url)
+                last_body[] = JSON.parse(String(copy(body)))
+                return json_resp(
+                    202,
+                    Dict(
+                        "data"     => make_job_data(job_id, proj_id, "SUBMITTED"),
+                        "included" => [make_project_data(proj_id, "p-auto")]
+                    )
+                )
+            elseif method == "GET" && occursin("/api/jobs/v1beta3", url)
+                return json_resp(200, Dict("data" => Any[], "links" => Dict("next" => nothing)))
+            elseif method == "GET" && occursin("/api/hugr/v1beta", url)
+                return json_resp(200, Dict("data" => Any[], "links" => Dict("next" => nothing)))
+            elseif method == "GET" && occursin("/api/projects/v1beta2", url)
+                return json_resp(200, Dict("data" => Any[], "links" => Dict("next" => nothing)))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        cl = NexusClient(; config = cfg, access_token = "t", refresh_token = "o", transport = tr, load_tokens = false)
+
+        start_execute_job(href, 10, SeleneConfig(; n_qubits = 6); name = "s1", project = proj, client = cl)
+        @test last_body[]["data"]["attributes"]["definition"]["items"][1]["n_qubits"] == 6
+
+        start_execute_job(href, 10, SeleneConfig(; n_qubits = 6); name = "s2", project = proj, n_qubits = 8, client = cl)
+        @test last_body[]["data"]["attributes"]["definition"]["items"][1]["n_qubits"] == 8
+
+        hc_emu = HeliosConfig(; system_name = "Helios-1E", emulator_config = HeliosEmulatorConfig(; n_qubits = 12))
+        start_execute_job(href, 10, hc_emu; name = "h1", project = proj, client = cl)
+        @test last_body[]["data"]["attributes"]["definition"]["items"][1]["n_qubits"] == 12
+
+        start_execute_job(href, 10, HeliosConfig(; system_name = "Helios-1"); name = "h2", project = proj, client = cl)
+        @test !haskey(last_body[]["data"]["attributes"]["definition"]["items"][1], "n_qubits")
+
+        list_jobs(; project = proj, client = cl)
+        list_hugrs(; project = proj, client = cl)
+        list_projects(; client = cl)
+        sort_hits = filter(u -> occursin("sort=-timestamps.created", u), seen_urls)
+        @test length(sort_hits) == 3
+    end
+
 end

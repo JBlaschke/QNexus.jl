@@ -23,6 +23,12 @@ function _normalize_vec(x, n::Int, label::AbstractString; allow_nothing = true)
     return fill(x, n)
 end
 
+_default_n_qubits(c::SeleneConfig)     = c.n_qubits
+_default_n_qubits(c::SelenePlusConfig) = c.n_qubits
+_default_n_qubits(c::HeliosConfig)     = c.emulator_config === nothing ?
+    nothing : c.emulator_config.n_qubits
+_default_n_qubits(::AbstractBackendConfig) = nothing
+
 """
     start_execute_job(programs, n_shots, backend_config; name, project = nothing, description = "", properties = nothing, valid_check = true, language = "AUTO", wasm_module_id = nothing, gpu_decoder_config_id = nothing, user_group = nothing, target_region = nothing, max_cost = nothing, n_qubits = nothing, compiler_version = nothing, client = default_client()) -> ExecuteJobRef
 
@@ -52,9 +58,11 @@ function start_execute_job(
     n = length(prog_list)
     n > 0 || throw(ArgumentError("`programs` must be non-empty."))
 
+    eff_nq = n_qubits === nothing ?
+        _default_n_qubits(backend_config) : n_qubits
     shots_vec = _normalize_vec(n_shots, n, "n_shots"; allow_nothing = true)
     cost_vec  = _normalize_vec(max_cost, n, "max_cost"; allow_nothing = true)
-    nq_vec    = _normalize_vec(n_qubits, n, "n_qubits"; allow_nothing = true)
+    nq_vec    = _normalize_vec(eff_nq, n, "n_qubits"; allow_nothing = true)
 
     items = Dict{String,Any}[]
     for i in 1:n
@@ -123,9 +131,10 @@ function start_execute_job(
 end
 
 """
-    list_jobs(; project = nothing, name_like = nothing, name_exact = nothing, status = nothing, job_type = nothing, page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{Union{ExecuteJobRef,CompileJobRef}}
+    list_jobs(; project = nothing, name_like = nothing, name_exact = nothing, status = nothing, job_type = nothing, sort = ["-timestamps.created"], page_number = nothing, page_size = 50, all_pages = true, scope = nothing, client = default_client()) -> Vector{Union{ExecuteJobRef,CompileJobRef}}
 
-List Nexus jobs matching the given filters (`GET /api/jobs/v1beta3`).
+List Nexus jobs matching the given filters (`GET /api/jobs/v1beta3`). Defaults
+to newest-first ordering (`sort = ["-timestamps.created"]`).
 """
 function list_jobs(;
             project::Union{ProjectRef,Nothing} = nothing,
@@ -133,6 +142,9 @@ function list_jobs(;
             name_exact::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
             status::Union{AbstractVector{JobStatusEnum},Nothing} = nothing,
             job_type::Union{AbstractVector{<:AbstractString},Nothing} = nothing,
+            sort::Union{AbstractVector{<:AbstractString},Nothing} = [
+                "-timestamps.created"
+            ],
             page_number::Union{Int,Nothing} = nothing,
             page_size::Int = 50,
             all_pages::Bool = true,
@@ -149,6 +161,9 @@ function list_jobs(;
             "page[number]" => page,
             "page[size]"   => page_size
         ]
+        if sort !== nothing
+            push!(params, "sort" => [String(s) for s in sort])
+        end
         if proj !== nothing
             push!(params, "filter[project][id]" => string(proj.id))
         end
