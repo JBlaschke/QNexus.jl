@@ -76,6 +76,7 @@ function start_execute_job(
     attrs = Dict{String,Any}(
         "name"        => String(name),
         "description" => String(description),
+        "properties"  => _merge_properties(properties),
         "job_type"    => "execute",
         "definition"  => Dict{String,Any}(
             "job_definition_type"   => "execute_job_definition",
@@ -94,10 +95,6 @@ function start_execute_job(
             "items"                 => items
         )
     )
-    merged_props = _merge_properties(properties)
-    if !isempty(merged_props)
-        attrs["properties"] = merged_props
-    end
 
     payload = Dict(
         "data" => Dict(

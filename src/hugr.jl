@@ -61,15 +61,12 @@ function upload_hugr(
     validate_magic && _validate_hugr_magic(raw_bytes)
 
     attrs = Dict{String,Any}(
-        "name"     => String(name),
-        "contents" => base64encode(raw_bytes)
+        "name"       => String(name),
+        "contents"   => base64encode(raw_bytes),
+        "properties" => _merge_properties(properties)
     )
     if description !== nothing
         attrs["description"] = String(description)
-    end
-    merged_props = _merge_properties(properties)
-    if !isempty(merged_props)
-        attrs["properties"] = merged_props
     end
     payload = Dict(
         "data" => Dict(
@@ -239,16 +236,14 @@ function update_hugr(
             properties::Union{AbstractDict,Nothing}    = nothing,
             client::NexusClient = default_client()
         )::HUGRRef
-    attrs = Dict{String,Any}()
+    attrs = Dict{String,Any}(
+        "properties" => _merge_properties(properties)
+    )
     if name !== nothing
         attrs["name"] = String(name)
     end
     if description !== nothing
         attrs["description"] = String(description)
-    end
-    merged_props = _merge_properties(properties)
-    if !isempty(merged_props)
-        attrs["properties"] = merged_props
     end
     payload = Dict(
         "data" => Dict(

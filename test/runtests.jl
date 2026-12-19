@@ -427,6 +427,7 @@ end
                 )
             elseif method == "POST" && uri.path == "/api/projects/v1beta2"
                 @test b["data"]["type"] == "project"
+                @test haskey(b["data"]["attributes"], "properties")
                 return json_resp(201, Dict("data" => make_project_data(proj_id, b["data"]["attributes"]["name"])))
             elseif method == "PATCH" && uri.path == "/api/projects/v1beta2/$proj_id"
                 return json_resp(200, Dict("data" => make_project_data(proj_id, "renamed"; archived = b["data"]["attributes"]["archived"])))
@@ -439,6 +440,7 @@ end
             # HUGR
             elseif method == "POST" && uri.path == "/api/hugr/v1beta2"
                 @test b["data"]["type"] == "hugr"
+                @test haskey(b["data"]["attributes"], "properties")
                 uploaded_b64[] = b["data"]["attributes"]["contents"]
                 return json_resp(
                     201,
@@ -465,6 +467,7 @@ end
                     )
                 )
             elseif method == "PATCH" && uri.path == "/api/hugr/v1beta/$hugr_id"
+                @test haskey(b["data"]["attributes"], "properties")
                 return json_resp(
                     200,
                     Dict(
@@ -476,6 +479,7 @@ end
             # Jobs
             elseif method == "POST" && uri.path == "/api/jobs/v1beta3"
                 @test b["data"]["attributes"]["job_type"] == "execute"
+                @test haskey(b["data"]["attributes"], "properties")
                 @test b["data"]["attributes"]["definition"]["job_definition_type"] == "execute_job_definition"
                 return json_resp(
                     202,

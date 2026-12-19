@@ -153,12 +153,13 @@ function create_project(
             properties::Union{AbstractDict,Nothing}    = nothing,
             client::NexusClient = default_client()
         )::ProjectRef
-    attrs = Dict{String,Any}("name" => String(name))
+    attrs = Dict{String,Any}(
+        "name"       => String(name),
+        "properties" => properties === nothing ?
+            Dict{String,Any}() : _to_string_dict(properties)
+    )
     if description !== nothing
         attrs["description"] = String(description)
-    end
-    if properties !== nothing
-        attrs["properties"] = _to_string_dict(properties)
     end
     payload = Dict(
         "data" => Dict(
