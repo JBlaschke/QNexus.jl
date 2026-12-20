@@ -15,6 +15,13 @@ const SAMPLE_TS = Dict(
     "modified" => "2026-10-23T13:26:45.100000Z"
 )
 
+struct MockWS
+    ch::Channel{Any}
+end
+Base.iterate(ws::MockWS) = iterate(ws.ch)
+Base.iterate(ws::MockWS, st) = iterate(ws.ch, st)
+Base.close(ws::MockWS) = close(ws.ch)
+
 function json_resp(
             status::Int, payload;
             headers::Vector{Pair{String,String}} = Pair{String,String}[]
@@ -2167,6 +2174,478 @@ end
             DateTime(2026, 10, 23, 12, 0, 0)
         @test QNexus._parse_datetime("2026-10-23 12:00:00 +00:00") ==
             DateTime(2026, 10, 23, 12, 0, 0)
+    end
+
+    @testset "WebSocket Push Notifications, Strategies & Loopback" begin
+        # 1. ws_url helper
+        @test ws_url(NexusConfig(; protocol = "https", domain = "x.test", port = 443)) ==
+            "wss://x.test"
+        @test ws_url(NexusConfig(; protocol = "http", domain = "x.test", port = 80)) ==
+            "ws://x.test"
+        @test ws_url(NexusConfig(; protocol = "https", domain = "x.test", port = 8443)) ==
+            "wss://x.test:8443"
+        @test ws_url(NexusConfig(; protocol = "http", domain = "127.0.0.1", port = 9000)) ==
+            "ws://127.0.0.1:9000"
+
+        # 2. Strategy validation
+        @test PollingStrategy().initial_interval == 1.0
+        @test WebsocketStrategy().ping_interval == 30.0
+        @test HybridStrategy().websocket_timeout == 600.0
+        @test_throws ArgumentError PollingStrategy(; initial_interval = -1)
+        @test_throws ArgumentError PollingStrategy(; backoff_factor = 0.5)
+        @test_throws ArgumentError PollingStrategy(; max_interval_queued = -1)
+        @test_throws ArgumentError PollingStrategy(; max_interval_running = -1)
+        @test_throws ArgumentError WebsocketStrategy(; ping_interval = 0)
+        @test_throws ArgumentError HybridStrategy(; websocket_timeout = 0)
+        @test_throws ArgumentError HybridStrategy(; ping_interval = -1)
+
+        proj_id = uuid4()
+        hugr_id = uuid4()
+        circ_id = uuid4()
+        comp_id = uuid4()
+        out_cid = uuid4()
+        job_id  = uuid4()
+        cjob_id = uuid4()
+        res_id1 = uuid4()
+        res_id2 = uuid4()
+        proj = ProjectRef(proj_id, Annotations(; name = "p-ws"), nothing, false)
+        st_sub = JobStatus(
+            SUBMITTED, "sub", nothing, nothing, nothing, nothing,
+            nothing, nothing, nothing, nothing, nothing
+        )
+        ws_job = ExecuteJobRef(
+            job_id, Annotations(; name = "ws-job"), SUBMITTED, "sub",
+            st_sub, proj, nothing
+        )
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+
+        # 3. Mock ws_transport: zero polling GETs under HybridStrategy & WebsocketStrategy
+        http_polls = Ref(0)
+        ws_urls = String[]
+        ws_cookies = String[]
+        push_tr = (handler, url, headers) -> begin
+            push!(ws_urls, url)
+            ck = QNexus._header_value(headers, "cookie")
+            push!(ws_cookies, something(ck, ""))
+            ch = Channel{Any}(8)
+            put!(ch, JSON.json(Dict("status" => "QUEUED", "message" => "q", "queue_position" => 3)))
+            put!(ch, Vector{UInt8}(codeunits(JSON.json(Dict("status" => "RUNNING", "message" => "r")))))
+            put!(ch, JSON.json(Dict("status" => "COMPLETED", "message" => "done", "cost" => 1.5)))
+            close(ch)
+            return handler(MockWS(ch))
+        end
+        no_poll_http = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            if occursin("/attributes/status", uri.path)
+                http_polls[] += 1
+            end
+            return json_resp(404, Dict("error" => "unexpected $method $(uri.path)"))
+        end
+        wcl = NexusClient(;
+            config = cfg, access_token = "ws-tok", refresh_token = "ws-oat",
+            transport = no_poll_http, ws_transport = push_tr, load_tokens = false
+        )
+
+        seen_statuses = JobStatusEnum[]
+        final_st = wait_for(
+            ws_job; on_status = st -> push!(seen_statuses, st.status), client = wcl
+        )
+        @test final_st.status == COMPLETED
+        @test final_st.cost == 1.5
+        @test seen_statuses == [QUEUED, RUNNING, COMPLETED]
+        @test http_polls[] == 0
+        @test ws_urls[1] ==
+            "wss://mock.nexus.test/api/jobs/v1beta3/$job_id/attributes/status/ws?scope=user"
+        @test occursin("myqos_id=ws-tok", ws_cookies[1])
+
+        empty!(seen_statuses)
+        final_ws = wait_for(
+            ws_job; strategy = WebsocketStrategy(),
+            on_status = st -> push!(seen_statuses, st.status), client = wcl
+        )
+        @test final_ws.status == COMPLETED
+        @test seen_statuses == [QUEUED, RUNNING, COMPLETED]
+        @test http_polls[] == 0
+
+        # HTTP-only client rejects WebsocketStrategy explicitly
+        http_only_cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = no_poll_http, load_tokens = false
+        )
+        @test http_only_cl.ws_transport === nothing
+        @test_throws ArgumentError wait_for(
+            ws_job; strategy = WebsocketStrategy(), client = http_only_cl
+        )
+
+        # 4. WebsocketStrategy throws JobError on pushed ERROR; watch_job respects raise_on_error
+        err_ws_tr = (handler, url, headers) -> begin
+            ch = Channel{Any}(4)
+            put!(ch, JSON.json(Dict("status" => "RUNNING", "message" => "r")))
+            put!(ch, JSON.json(Dict("status" => "ERROR", "message" => "bad", "error_detail" => "boom")))
+            close(ch)
+            return handler(MockWS(ch))
+        end
+        err_wcl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = no_poll_http, ws_transport = err_ws_tr, load_tokens = false
+        )
+        @test_throws JobError wait_for(
+            ws_job; strategy = WebsocketStrategy(), client = err_wcl
+        )
+        watched_clean = collect(watch_job(
+            ws_job; strategy = WebsocketStrategy(), client = err_wcl
+        ))
+        @test [s.status for s in watched_clean] == [RUNNING, ERROR]
+        watch_err = try
+            collect(watch_job(
+                ws_job; strategy = WebsocketStrategy(),
+                raise_on_error = true, client = err_wcl
+            ))
+            nothing
+        catch e
+            e
+        end
+        @test watch_err isa TaskFailedException
+        @test watch_err.task.exception isa JobError
+
+        # 5. open_ws 401 token refresh + single retry (HTTP v2 WebSocketError format)
+        ws_auth_calls = Ref(0)
+        http_refreshes = Ref(0)
+        ws_401_tr = (handler, url, headers) -> begin
+            ws_auth_calls[] += 1
+            ck = QNexus._header_value(headers, "cookie")
+            if ck !== nothing && occursin("myqos_id=stale-ws", ck)
+                throw(HTTP.WebSockets.WebSocketError(
+                    HTTP.WebSockets.CloseFrameBody(
+                        1002, "websocket handshake failed: status 401"
+                    )
+                ))
+            end
+            @test ck !== nothing && occursin("myqos_id=fresh-ws", ck)
+            ch = Channel{Any}(2)
+            put!(ch, JSON.json(Dict("status" => "COMPLETED", "message" => "ok")))
+            close(ch)
+            return handler(MockWS(ch))
+        end
+        refresh_http = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            if method == "POST" && uri.path == "/auth/tokens/refresh"
+                http_refreshes[] += 1
+                return json_resp(
+                    200, Dict("ok" => true);
+                    headers = ["Set-Cookie" => "myqos_id=fresh-ws"]
+                )
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        cl_401 = NexusClient(;
+            config = cfg, access_token = "stale-ws", refresh_token = "oat-ws",
+            transport = refresh_http, ws_transport = ws_401_tr,
+            load_tokens = false, in_memory_tokens = true
+        )
+        @test wait_for(ws_job; strategy = WebsocketStrategy(), client = cl_401).status ==
+            COMPLETED
+        @test http_refreshes[] == 1
+        @test ws_auth_calls[] == 2
+        @test cl_401.access_token == "fresh-ws"
+
+        # 6. HybridStrategy fallbacks: (a) websocket_timeout, (b) upgrade error, (c) early close
+        poll_hits = Ref(0)
+        fb_http = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            if method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id/attributes/status"
+                poll_hits[] += 1
+                return json_resp(200, Dict("status" => "COMPLETED", "message" => "polled"))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        # (a) Idle WebSocket closes when deadline timer fires
+        idle_ws_tr = (handler, url, headers) -> begin
+            ch = Channel{Any}(2)
+            return handler(MockWS(ch))
+        end
+        cl_idle = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = fb_http, ws_transport = idle_ws_tr, load_tokens = false
+        )
+        poll_hits[] = 0
+        st_a = wait_for(
+            ws_job;
+            strategy = HybridStrategy(; websocket_timeout = 0.08, sleep_fn = _ -> nothing),
+            client = cl_idle
+        )
+        @test st_a.status == COMPLETED && poll_hits[] == 1
+
+        # (b) Proxy 502 upgrade error falls back to polling
+        proxy_ws_tr = (handler, url, headers) -> throw(
+            HTTP.WebSockets.WebSocketError(
+                HTTP.WebSockets.CloseFrameBody(
+                    1002, "websocket handshake failed: status 502"
+                )
+            )
+        )
+        cl_proxy = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = fb_http, ws_transport = proxy_ws_tr, load_tokens = false
+        )
+        poll_hits[] = 0
+        st_b = wait_for(
+            ws_job;
+            strategy = HybridStrategy(; sleep_fn = _ -> nothing),
+            client = cl_proxy
+        )
+        @test st_b.status == COMPLETED && poll_hits[] == 1
+
+        # (c) Early WS close before terminal state falls back to polling
+        early_ws_tr = (handler, url, headers) -> begin
+            ch = Channel{Any}(2)
+            put!(ch, JSON.json(Dict("status" => "RUNNING", "message" => "halfway")))
+            close(ch)
+            return handler(MockWS(ch))
+        end
+        cl_early = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = fb_http, ws_transport = early_ws_tr, load_tokens = false
+        )
+        poll_hits[] = 0
+        st_c = wait_for(
+            ws_job;
+            strategy = HybridStrategy(; sleep_fn = _ -> nothing),
+            client = cl_early
+        )
+        @test st_c.status == COMPLETED && poll_hits[] == 1
+
+        # 7. stream_results wakes immediately on WS push (initial_interval = 60.0!)
+        sr_polls = Ref(0)
+        sr_http = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            q = URIs.queryparams(uri)
+            if method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id"
+                sr_polls[] += 1
+                if sr_polls[] == 1
+                    i1 = Dict("program_id" => string(hugr_id), "item_id" => 1,
+                              "status" => Dict("status" => "RUNNING", "message" => "r"))
+                    i2 = Dict("program_id" => string(hugr_id), "item_id" => 2,
+                              "status" => Dict("status" => "QUEUED", "message" => "q"))
+                    return json_resp(200, Dict(
+                        "data" => make_job_data(job_id, proj_id, "RUNNING"; items = [i1, i2])
+                    ))
+                end
+                i1 = Dict("program_id" => string(hugr_id), "result_id" => string(res_id1),
+                          "result_type" => "QSYS", "item_id" => 1,
+                          "status" => Dict("status" => "COMPLETED", "message" => "ok"))
+                i2 = Dict("program_id" => string(hugr_id), "result_id" => string(res_id2),
+                          "result_type" => "QSYS", "item_id" => 2,
+                          "status" => Dict("status" => "COMPLETED", "message" => "ok"))
+                return json_resp(200, Dict(
+                    "data" => make_job_data(job_id, proj_id, "COMPLETED"; items = [i1, i2])
+                ))
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id1"
+                return get(q, "chunk_number", "0") == "0" ?
+                    json_resp(200, Dict("data" => Dict("id" => string(res_id1), "type" => "partialqsysresult",
+                                                       "attributes" => Dict("results" => [[["c", 0]]])))) :
+                    json_resp(404, Dict("error" => "done"))
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id2"
+                return get(q, "chunk_number", "0") == "0" ?
+                    json_resp(200, Dict("data" => Dict("id" => string(res_id2), "type" => "partialqsysresult",
+                                                       "attributes" => Dict("results" => [[["c", 1]]])))) :
+                    json_resp(404, Dict("error" => "done"))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        sr_ws_tr = (handler, url, headers) -> begin
+            ch = Channel{Any}(4)
+            pusher = @async begin
+                sleep(0.05)
+                try
+                    put!(ch, JSON.json(Dict("status" => "COMPLETED", "message" => "wake")))
+                    close(ch)
+                catch
+                end
+            end
+            try
+                return handler(MockWS(ch))
+            finally
+                close(ch)
+                wait(pusher)
+            end
+        end
+        cl_sr = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = sr_http, ws_transport = sr_ws_tr, load_tokens = false
+        )
+        t_sr = time()
+        sr_items = collect(stream_results(ws_job; initial_interval = 60.0, client = cl_sr))
+        @test (time() - t_sr) < 2.0
+        @test length(sr_items) == 2
+        @test sr_polls[] == 2
+
+        # 8. execute, compile_circuit, resume_job & estimate_cost forward strategy & on_status
+        fwd_http = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            q = URIs.queryparams(uri)
+            b = isempty(body) ? nothing : JSON.parse(String(copy(body)))
+            if method == "POST" && uri.path == "/api/jobs/v1beta3"
+                jt = b["data"]["attributes"]["job_type"]
+                jid = jt == "compile" ? cjob_id : job_id
+                return json_resp(202, Dict("data" => make_job_data(jid, proj_id, "SUBMITTED"; job_type = jt)))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id"
+                i1 = Dict("program_id" => string(hugr_id), "result_id" => string(res_id1),
+                          "result_type" => "QSYS", "item_id" => 1,
+                          "status" => Dict("status" => "COMPLETED", "message" => "ok",
+                                           "cost" => 2.5, "cost_confidence" => 0.9))
+                return json_resp(200, Dict("data" => make_job_data(job_id, proj_id, "COMPLETED"; items = [i1])))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$cjob_id"
+                i1 = Dict("program_id" => string(circ_id), "compilation_id" => string(comp_id),
+                          "compiled_circuit_id" => string(out_cid), "item_id" => 1,
+                          "status" => Dict("status" => "COMPLETED", "message" => "ok"))
+                return json_resp(200, Dict("data" => make_job_data(cjob_id, proj_id, "COMPLETED"; items = [i1], job_type = "compile")))
+            elseif method == "GET" && uri.path == "/api/circuits/v1beta2/$out_cid"
+                return json_resp(200, Dict("data" => Dict(
+                    "type" => "circuit", "id" => string(out_cid),
+                    "attributes" => Dict("name" => "opt", "properties" => Dict(), "timestamps" => SAMPLE_TS)
+                )))
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id1"
+                return get(q, "chunk_number", "0") == "0" ?
+                    json_resp(200, Dict("data" => Dict("id" => string(res_id1), "type" => "partialqsysresult",
+                                                       "attributes" => Dict("results" => [[["c", 0]]])))) :
+                    json_resp(404, Dict("error" => "done"))
+            end
+            return json_resp(404, Dict("error" => "nope $method $(uri.path)"))
+        end
+        cl_fwd = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = fwd_http, ws_transport = push_tr, load_tokens = false
+        )
+        href_fwd = HUGRRef(hugr_id, Annotations(; name = "h"), proj)
+        cref_fwd = CircuitRef(circ_id, Annotations(; name = "c"), proj)
+        ev = JobStatusEnum[]
+        @test execute(
+            href_fwd, 1, HeliosConfig(; system_name = "Helios-1E");
+            name = "e", project = proj, strategy = WebsocketStrategy(),
+            on_status = s -> push!(ev, s.status), client = cl_fwd
+        ) isa QsysResult
+        @test ev == [QUEUED, RUNNING, COMPLETED]
+
+        empty!(ev)
+        @test compile_circuit(
+            cref_fwd, QuantinuumConfig(; device_name = "H2-1E");
+            name = "c", project = proj, strategy = WebsocketStrategy(),
+            on_status = s -> push!(ev, s.status), client = cl_fwd
+        ).id == out_cid
+        @test ev == [QUEUED, RUNNING, COMPLETED]
+
+        empty!(ev)
+        @test estimate_cost(
+            href_fwd, 10; project = proj, strategy = WebsocketStrategy(),
+            on_status = s -> push!(ev, s.status), client = cl_fwd
+        ) == [(2.5, 0.9)]
+        @test ev == [QUEUED, RUNNING, COMPLETED]
+
+        empty!(ev)
+        @test length(resume_job(
+            ws_job; strategy = WebsocketStrategy(),
+            on_status = s -> push!(ev, s.status), client = cl_fwd
+        )) == 1
+        @test ev == [QUEUED, RUNNING, COMPLETED]
+
+        # 9. Real loopback HTTP.WebSockets.listen! end-to-end test
+        saw_cookie = Ref("")
+        ws_srv = HTTP.WebSockets.listen!("127.0.0.1", 0) do ws
+            if hasproperty(ws, :request)
+                saw_cookie[] = HTTP.header(ws.request, "Cookie", "")
+            end
+            HTTP.WebSockets.send(
+                ws, JSON.json(Dict("status" => "QUEUED", "message" => "queued"))
+            )
+            sleep(0.03)
+            HTTP.WebSockets.send(
+                ws, JSON.json(Dict("status" => "COMPLETED", "message" => "done"))
+            )
+            close(ws)
+        end
+        try
+            ws_port = hasproperty(ws_srv, :bound_address) ?
+                parse(Int, split(string(ws_srv.bound_address), ':')[end]) :
+                Int(HTTP.port(ws_srv))
+            lb_cfg = NexusConfig(;
+                protocol = "http", domain = "127.0.0.1",
+                port = ws_port, verify_ssl = false, store_tokens = false
+            )
+            lb_cl = NexusClient(;
+                config = lb_cfg, access_token = "lb-ws-tok",
+                refresh_token = "lb-ws-oat", load_tokens = false
+            )
+            lb_seen = JobStatusEnum[]
+            lb_st = wait_for(
+                ws_job;
+                strategy  = WebsocketStrategy(; ping_interval = nothing),
+                on_status = s -> push!(lb_seen, s.status),
+                client    = lb_cl
+            )
+            @test lb_st.status == COMPLETED
+            @test lb_seen == [QUEUED, COMPLETED]
+            if !isempty(saw_cookie[])
+                @test occursin("myqos_id=lb-ws-tok", saw_cookie[])
+            end
+
+            lb_watched = collect(watch_job(
+                ws_job;
+                strategy = WebsocketStrategy(; ping_interval = nothing),
+                client   = lb_cl
+            ))
+            @test [s.status for s in lb_watched] == [QUEUED, COMPLETED]
+        finally
+            close(ws_srv)
+        end
+
+        # Idle loopback WS server + HybridStrategy timeout -> HTTP polling fallback
+        idle_srv = HTTP.WebSockets.listen!("127.0.0.1", 0) do ws
+            HTTP.WebSockets.send(
+                ws, JSON.json(Dict("status" => "QUEUED", "message" => "idle"))
+            )
+            for _ in ws
+            end
+        end
+        try
+            idle_port = hasproperty(idle_srv, :bound_address) ?
+                parse(Int, split(string(idle_srv.bound_address), ':')[end]) :
+                Int(HTTP.port(idle_srv))
+            idle_cfg = NexusConfig(;
+                protocol = "http", domain = "127.0.0.1",
+                port = idle_port, verify_ssl = false, store_tokens = false
+            )
+            idle_polls = Ref(0)
+            idle_cl = NexusClient(;
+                config        = idle_cfg,
+                access_token  = "tok",
+                refresh_token = "oat",
+                transport     = (m, u, h, b) -> begin
+                    idle_polls[] += 1
+                    json_resp(200, Dict("status" => "COMPLETED", "message" => "fb"))
+                end,
+                ws_transport  = (handler, u, h) -> default_ws_transport(
+                    handler, u, h; verify_ssl = false, connect_timeout = 5.0
+                ),
+                load_tokens   = false
+            )
+            idle_st = wait_for(
+                ws_job;
+                strategy = HybridStrategy(;
+                    websocket_timeout = 0.15,
+                    ping_interval     = nothing,
+                    sleep_fn          = _ -> nothing
+                ),
+                client   = idle_cl
+            )
+            @test idle_st.status == COMPLETED
+            @test idle_polls[] == 1
+        finally
+            close(idle_srv)
+        end
     end
 
     @testset "QNexusGuppyExt (Stub Guppy)" begin

@@ -39,6 +39,7 @@ PROD_SG_DOMAIN
 region_hostname
 NexusConfig
 base_url
+ws_url
 set_active_project!
 get_active_project
 set_active_scope!
@@ -60,10 +61,12 @@ with_batch
 ```@docs
 RawResponse
 default_http_transport
+default_ws_transport
 NexusClient
 default_client
 with_client
 request_json
+open_ws
 ```
 
 ## Authentication
@@ -173,10 +176,15 @@ update_gpu_decoder_config
 start_execute_job
 start_compile_job
 compile_circuit
+AbstractWaitStrategy
+PollingStrategy
+WebsocketStrategy
+HybridStrategy
 list_jobs
 get_job
 job_status
 wait_for
+watch_job
 cancel_job
 retry_job
 delete_job

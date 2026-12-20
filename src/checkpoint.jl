@@ -173,6 +173,7 @@ end
         job_or_path;
         wait = true, download = true, allow_incomplete = false,
         version = RESULT_DEFAULT, timeout = nothing,
+        strategy = nothing, on_status = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
         sleep_fn = sleep, scope = nothing, client = default_client()
@@ -186,17 +187,19 @@ jobs). When `download = false`, returns the refreshed job reference.
 """
 function resume_job(
             job::ExecuteJobRef;
-            wait::Bool                           = true,
-            download::Bool                       = true,
-            allow_incomplete::Bool               = false,
-            version::Int                         = RESULT_DEFAULT,
-            timeout::Union{Real,Nothing}         = nothing,
-            initial_interval::Real               = 1.0,
-            backoff_factor::Real                 = 1.5,
-            max_interval_queued::Real            = 30.0,
-            max_interval_running::Real           = 10.0,
-            sleep_fn                             = sleep,
-            scope::Union{AbstractString,Nothing} = nothing,
+            wait::Bool                                    = true,
+            download::Bool                                = true,
+            allow_incomplete::Bool                        = false,
+            version::Int                                  = RESULT_DEFAULT,
+            timeout::Union{Real,Nothing}                  = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            on_status                                     = nothing,
+            initial_interval::Real                        = 1.0,
+            backoff_factor::Real                          = 1.5,
+            max_interval_queued::Real                     = 30.0,
+            max_interval_running::Real                    = 10.0,
+            sleep_fn                                      = sleep,
+            scope::Union{AbstractString,Nothing}          = nothing,
             client::NexusClient = default_client()
         )
     refreshed = get_job(
@@ -206,6 +209,8 @@ function resume_job(
         wait_for(
             refreshed;
             timeout              = timeout,
+            strategy             = strategy,
+            on_status            = on_status,
             initial_interval     = initial_interval,
             backoff_factor       = backoff_factor,
             max_interval_queued  = max_interval_queued,
@@ -246,16 +251,18 @@ end
 
 function resume_job(
             job::CompileJobRef;
-            wait::Bool                           = true,
-            download::Bool                       = true,
-            allow_incomplete::Bool               = false,
-            timeout::Union{Real,Nothing}         = nothing,
-            initial_interval::Real               = 1.0,
-            backoff_factor::Real                 = 1.5,
-            max_interval_queued::Real            = 30.0,
-            max_interval_running::Real           = 10.0,
-            sleep_fn                             = sleep,
-            scope::Union{AbstractString,Nothing} = nothing,
+            wait::Bool                                    = true,
+            download::Bool                                = true,
+            allow_incomplete::Bool                        = false,
+            timeout::Union{Real,Nothing}                  = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            on_status                                     = nothing,
+            initial_interval::Real                        = 1.0,
+            backoff_factor::Real                          = 1.5,
+            max_interval_queued::Real                     = 30.0,
+            max_interval_running::Real                    = 10.0,
+            sleep_fn                                      = sleep,
+            scope::Union{AbstractString,Nothing}          = nothing,
             client::NexusClient = default_client()
         )
     refreshed = get_job(
@@ -265,6 +272,8 @@ function resume_job(
         wait_for(
             refreshed;
             timeout              = timeout,
+            strategy             = strategy,
+            on_status            = on_status,
             initial_interval     = initial_interval,
             backoff_factor       = backoff_factor,
             max_interval_queued  = max_interval_queued,

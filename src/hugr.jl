@@ -291,7 +291,8 @@ end
     estimate_cost(
         programs, n_shots;
         project = nothing, system_name = "Helios-1", timeout = nothing,
-        target_region = nothing, poll_interval = 1.0, client = default_client()
+        target_region = nothing, strategy = nothing, on_status = nothing,
+        poll_interval = 1.0, client = default_client()
     ) -> Vector{Tuple{Float64,Float64}}
 
 Run a syntax-checker costing job on `"\$(system_name)SC"` and return `(cost,
@@ -304,6 +305,8 @@ function estimate_cost(
             system_name::AbstractString                = "Helios-1",
             timeout::Union{Real,Nothing}               = nothing,
             target_region::Union{AbstractString,Symbol,Nothing} = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            on_status                                  = nothing,
             poll_interval::Real                        = 1.0,
             client::NexusClient = default_client()
         )::Vector{Tuple{Float64,Float64}}
@@ -329,7 +332,11 @@ function estimate_cost(
     )
     wait_for(
         job;
-        timeout = timeout, initial_interval = poll_interval, client = client
+        timeout          = timeout,
+        strategy         = strategy,
+        on_status        = on_status,
+        initial_interval = poll_interval,
+        client           = client
     )
     return job_cost_confidence(job; client = client)
 end

@@ -44,7 +44,7 @@ export JobError, JobTimeoutError
 
 # Configuration & Context
 export PROD_US_DOMAIN, PROD_SG_DOMAIN, region_hostname
-export NexusConfig, base_url
+export NexusConfig, base_url, ws_url
 export set_active_project!, get_active_project
 export set_active_scope!, get_active_scope
 export set_target_region!, get_target_region
@@ -53,8 +53,8 @@ export with_project, with_properties, with_scope, with_target_region
 export with_context, with_batch
 
 # Client & Transport
-export RawResponse, default_http_transport
-export NexusClient, default_client, with_client, request_json
+export RawResponse, default_http_transport, default_ws_transport
+export NexusClient, default_client, with_client, request_json, open_ws
 
 # Authentication
 export login, login_with_credentials, login_with_token, logout
@@ -100,7 +100,9 @@ export update_gpu_decoder_config
 
 # Jobs, Compilation, Streaming & Checkpointing
 export start_execute_job, start_compile_job, compile_circuit
-export list_jobs, get_job, job_status, wait_for
+export AbstractWaitStrategy, PollingStrategy, WebsocketStrategy
+export HybridStrategy
+export list_jobs, get_job, job_status, wait_for, watch_job
 export cancel_job, retry_job, delete_job, job_results
 export get_compilation_output
 export job_cost, job_cost_confidence

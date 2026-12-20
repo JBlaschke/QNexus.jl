@@ -105,6 +105,10 @@ module jobs
     const get               = QNexus.get_job
     const status            = QNexus.job_status
     const wait_for          = QNexus.wait_for
+    const watch             = QNexus.watch_job
+    const PollingStrategy   = QNexus.PollingStrategy
+    const WebsocketStrategy = QNexus.WebsocketStrategy
+    const HybridStrategy    = QNexus.HybridStrategy
     const cancel            = QNexus.cancel_job
     const retry_submission  = QNexus.retry_job
     const delete            = QNexus.delete_job

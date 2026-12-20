@@ -23,9 +23,14 @@ end-to-end in Julia.
   [`with_project`](@ref), [`with_properties`](@ref), [`with_scope`](@ref),
   [`with_target_region`](@ref), [`with_context`](@ref), and [`with_batch`](@ref)
   isolate concurrent Julia tasks and hardware batch sessions.
-- **Checkpointing, Async & Streaming**: [`save_job_ref`](@ref) /
-  [`resume_job`](@ref) for Slurm-resilient polling, [`execute_async`](@ref), and
-  [`stream_results`](@ref).
+- **Push Notifications, Checkpointing, Async & Streaming**:
+  [`wait_for`](@ref) defaults to [`HybridStrategy`](@ref) (instant WebSocket
+  push via `HTTP.WebSockets` with automatic [`PollingStrategy`](@ref)
+  fallback), alongside [`WebsocketStrategy`](@ref) and [`watch_job`](@ref).
+  [`save_job_ref`](@ref) / [`resume_job`](@ref) provide Slurm-resilient
+  recovery, [`execute_async`](@ref) runs asynchronously, and
+  [`stream_results`](@ref) yields completed items with WebSocket-triggered
+  wakeups.
 - **Circuits, WASM & GPU Decoders**: TKET circuits ([`compile_circuit`](@ref)),
   WebAssembly modules ([`upload_wasm`](@ref)), and GPU decoder configs
   ([`upload_gpu_decoder_config`](@ref)).

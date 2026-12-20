@@ -112,6 +112,45 @@ function default_http_transport(
     return RawResponse(Int(resp.status), hdrs, Vector{UInt8}(resp.body))
 end
 
+function _is_ws_401(err)::Bool
+    if hasproperty(err, :status) && getproperty(err, :status) == 401
+        return true
+    elseif hasproperty(err, :response)
+        resp = getproperty(err, :response)
+        if hasproperty(resp, :status) && getproperty(resp, :status) == 401
+            return true
+        end
+    elseif err isa HTTP.WebSockets.WebSocketError &&
+           occursin(r"\b401\b", string(err))
+        return true
+    end
+    return false
+end
+
+"""
+    default_ws_transport(
+        handler, url, headers;
+        verify_ssl = true, connect_timeout = 30.0
+    )
+
+Open a client WebSocket connection via `HTTP.WebSockets.open`, passing
+`handler(ws)` and returning its result.
+"""
+function default_ws_transport(
+            handler::Function, url::AbstractString,
+            headers::Vector{Pair{String,String}};
+            verify_ssl::Bool      = true,
+            connect_timeout::Real = 30.0
+        )
+    return HTTP.WebSockets.open(
+        handler, url;
+        headers                  = headers,
+        suppress_close_error     = true,
+        require_ssl_verification = verify_ssl,
+        connect_timeout          = Int(ceil(connect_timeout))
+    )
+end
+
 # ---------------------------------------------------------------------------
 # Token persistence (compatible with Python `qnx login` under ~/.qnx/auth/)
 # ---------------------------------------------------------------------------
@@ -199,18 +238,23 @@ end
 """
     NexusClient(;
         config = NexusConfig(), access_token = nothing, refresh_token = nothing,
-        transport = nothing, load_tokens = true, in_memory_tokens = false
+        transport = nothing, ws_transport = missing, load_tokens = true,
+        in_memory_tokens = false
     )
 
 HTTP client holding a [`NexusConfig`](@ref), session cookies (`myqos_id` and
-`myqos_oat`), a thread-safe refresh lock, and a pluggable `transport` callable
-`(method, url, headers, body) -> RawResponse`.
+`myqos_oat`), a thread-safe refresh lock, a pluggable HTTP `transport` callable
+`(method, url, headers, body) -> RawResponse`, and an optional WebSocket
+`ws_transport` callable `(handler, url, headers) -> result`. When a custom HTTP
+`transport` is supplied and `ws_transport` is omitted, `ws_transport` defaults
+to `nothing` so [`HybridStrategy`](@ref) seamlessly uses polling.
 """
 mutable struct NexusClient
     config::NexusConfig
     access_token::Union{String,Nothing}
     refresh_token::Union{String,Nothing}
     transport::Any
+    ws_transport::Any
     lock::ReentrantLock
     in_memory_tokens::Bool
 end
@@ -222,8 +266,9 @@ function NexusClient(;
             config::NexusConfig = NexusConfig(),
             access_token::Union{AbstractString,Nothing}  = nothing,
             refresh_token::Union{AbstractString,Nothing} = nothing,
-            transport             = nothing,
-            load_tokens::Bool     = true,
+            transport              = nothing,
+            ws_transport           = missing,
+            load_tokens::Bool      = true,
             in_memory_tokens::Bool = false
         )
     acc = access_token === nothing ? nothing : String(access_token)
@@ -246,7 +291,20 @@ function NexusClient(;
             read_timeout    = config.read_timeout
         )
     end
-    return NexusClient(config, acc, ref, tr, ReentrantLock(), in_memory_tokens)
+    wtr = if ws_transport !== missing
+        ws_transport
+    elseif transport !== nothing
+        nothing
+    else
+        (handler, u, h) -> default_ws_transport(
+            handler, u, h;
+            verify_ssl      = config.verify_ssl,
+            connect_timeout = config.connect_timeout
+        )
+    end
+    return NexusClient(
+        config, acc, ref, tr, wtr, ReentrantLock(), in_memory_tokens
+    )
 end
 
 const _DEFAULT_CLIENT = Ref{Union{NexusClient,Nothing}}(nothing)
@@ -320,6 +378,14 @@ function _build_url(
         )
     p = startswith(path, "/") ? String(path) : "/$path"
     return base_url(cfg) * p * _encode_query(query)
+end
+
+function _build_ws_url(
+            cfg::NexusConfig, path::AbstractString,
+            query::Union{AbstractDict,Vector,Nothing}
+        )
+    p = startswith(path, "/") ? String(path) : "/$path"
+    return ws_url(cfg) * p * _encode_query(query)
 end
 
 function _cookie_header(client::NexusClient; include_access::Bool = true)
@@ -614,4 +680,60 @@ function request_json(
         _check_sunset(path, resp)
     end
     return resp
+end
+
+"""
+    open_ws(
+        f::Function, client::NexusClient, path::AbstractString;
+        query = nothing, auth = true,
+        extra_headers = Pair{String,String}[]
+    )
+
+Open a WebSocket connection to `path` on `client`, attaching session cookies
+when `auth = true` and refreshing `myqos_id` once if the handshake fails with
+HTTP `401`.
+"""
+function open_ws(
+            f::Function, client::NexusClient, path::AbstractString;
+            query::Union{AbstractDict,Vector,Nothing} = nothing,
+            auth::Bool = true,
+            extra_headers::Vector{Pair{String,String}} = Pair{String,String}[]
+        )
+    client.ws_transport === nothing && throw(ArgumentError(
+        "NexusClient has no WebSocket transport configured."
+    ))
+    url = _build_ws_url(client.config, path, query)
+    base_headers = Pair{String,String}["X-qnexus-version" => _CLIENT_VERSION]
+    append!(base_headers, extra_headers)
+
+    headers = copy(base_headers)
+    used_access_token = nothing
+    if auth
+        cookie, used_access_token = lock(client.lock) do
+            (
+                _cookie_header(client; include_access = true),
+                client.access_token
+            )
+        end
+        if !isempty(cookie)
+            push!(headers, "Cookie" => cookie)
+        end
+    end
+
+    try
+        return client.ws_transport(f, url, headers)
+    catch err
+        if auth && _is_ws_401(err)
+            _refresh_access_token!(client, used_access_token)
+            retry_headers = copy(base_headers)
+            cookie = lock(client.lock) do
+                _cookie_header(client; include_access = true)
+            end
+            if !isempty(cookie)
+                push!(retry_headers, "Cookie" => cookie)
+            end
+            return client.ws_transport(f, url, retry_headers)
+        end
+        rethrow()
+    end
 end

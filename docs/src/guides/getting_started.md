@@ -50,6 +50,10 @@ with bounded exponential backoff (`NEXUS_MAX_RETRIES`,
 `NEXUS_READ_TIMEOUT_SECONDS`). Sessions started with
 [`login_with_token`](@ref) stay strictly in memory across token refreshes.
 
+WebSocket status streams (`ws(s)://.../api/jobs/v1beta3/{id}/attributes/status/ws`)
+use the same cookie header and automatic single `401` refresh via
+[`open_ws`](@ref).
+
 ## Working with Projects & HUGR Programs
 
 ```julia

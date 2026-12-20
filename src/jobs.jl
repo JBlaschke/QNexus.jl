@@ -323,51 +323,144 @@ function job_status(
     return _parse_job_status(_json_body(resp))
 end
 
-"""
-    wait_for(
-        job;
-        wait_for_status = COMPLETED, timeout = nothing,
-        initial_interval = 1.0, backoff_factor = 1.5,
-        max_interval_queued = 30.0, max_interval_running = 10.0,
-        sleep_fn = sleep, scope = nothing, client = default_client()
-    ) -> JobStatus
+function _ws_close_safe(ws)
+    ws === nothing && return nothing
+    try
+        if ws isa HTTP.WebSockets.WebSocket
+            HTTP.WebSockets.isclosed(ws) || close(ws)
+        else
+            close(ws)
+        end
+    catch
+    end
+    return nothing
+end
 
-Poll `job` with exponential backoff until it reaches `wait_for_status` or a
-terminal state. Throws [`JobError`](@ref) on unexpected terminal failure states
-and [`JobTimeoutError`](@ref) if `timeout` seconds elapse.
-"""
-function wait_for(
-            job;
-            wait_for_status::JobStatusEnum = COMPLETED,
-            timeout::Union{Real,Nothing}   = nothing,
-            initial_interval::Real         = 1.0,
-            backoff_factor::Real           = 1.5,
-            max_interval_queued::Real      = 30.0,
-            max_interval_running::Real     = 10.0,
-            sleep_fn                       = sleep,
-            scope::Union{AbstractString,Nothing} = nothing,
-            client::NexusClient = default_client()
+function _ws_ping_safe(ws)
+    try
+        if ws isa HTTP.WebSockets.WebSocket && !HTTP.WebSockets.isclosed(ws)
+            HTTP.WebSockets.ping(ws)
+        end
+    catch
+    end
+    return nothing
+end
+
+_ws_status_path(job) =
+    "/api/jobs/v1beta3/$(_esc_seg(job.id))/attributes/status/ws"
+
+function _decode_ws_frame(raw)
+    text = if raw isa AbstractString
+        String(raw)
+    elseif raw isa AbstractVector{UInt8}
+        String(copy(raw))
+    else
+        return nothing
+    end
+    stripped = strip(text)
+    isempty(stripped) && return nothing
+    parsed = JSON.parse(stripped)
+    if parsed isa AbstractDict && haskey(parsed, "status")
+        return _parse_job_status(parsed)
+    end
+    return nothing
+end
+
+function _is_wait_finished(st::JobStatus, wait_for_status::JobStatusEnum)::Bool
+    return !(st.status in WAITING_STATUS) || st.status == wait_for_status
+end
+
+function _check_terminal_status(
+            job, st::JobStatus, wait_for_status::JobStatusEnum
         )::JobStatus
-    eff_timeout = timeout === nothing ?
-        client.config.default_job_timeout : Float64(timeout)
-    t0 = time()
-    interval = Float64(initial_interval)
+    if st.status in _TERMINAL_ERROR_STATUS && st.status != wait_for_status
+        detail = st.error_detail === nothing ? st.message : st.error_detail
+        throw(JobError(
+            "Job $(job.id) finished with status $(st.status): $detail",
+            st
+        ))
+    end
+    return st
+end
 
+function _ws_listen_statuses(
+            on_frame::Function, job;
+            deadline::Union{Float64,Nothing}              = nothing,
+            ping_interval::Union{Float64,Nothing}         = 30.0,
+            scope::Union{AbstractString,Nothing}          = nothing,
+            client::NexusClient                           = default_client(),
+            ws_ref::Union{Base.RefValue{Any},Nothing}     = nothing,
+            stop_flag::Union{Threads.Atomic{Bool},Nothing} = nothing
+        )::Symbol
+    if stop_flag !== nothing && stop_flag[]
+        return :closed
+    end
+    if deadline !== nothing && time() >= deadline
+        return :timeout
+    end
+    sc = _resolve_scope(scope)
+    timed_out = Ref(false)
+    done = Ref(false)
+    open_ws(client, _ws_status_path(job); query = Dict("scope" => sc)) do ws
+        ws_ref !== nothing && (ws_ref[] = ws)
+        deadline_timer = nothing
+        ping_timer = nothing
+        try
+            if stop_flag !== nothing && stop_flag[]
+                _ws_close_safe(ws)
+                return nothing
+            end
+            if deadline !== nothing
+                remaining = max(0.0, deadline - time())
+                deadline_timer = Timer(remaining) do _
+                    timed_out[] = true
+                    _ws_close_safe(ws)
+                end
+            end
+            if ping_interval !== nothing && ws isa HTTP.WebSockets.WebSocket
+                ping_timer = Timer(ping_interval; interval = ping_interval) do _
+                    _ws_ping_safe(ws)
+                end
+            end
+            for raw in ws
+                if stop_flag !== nothing && stop_flag[]
+                    _ws_close_safe(ws)
+                    break
+                end
+                st = _decode_ws_frame(raw)
+                st === nothing && continue
+                keep_going = on_frame(st)::Bool
+                if !keep_going
+                    done[] = true
+                    _ws_close_safe(ws)
+                    break
+                end
+            end
+        finally
+            ping_timer !== nothing && close(ping_timer)
+            deadline_timer !== nothing && close(deadline_timer)
+            ws_ref !== nothing && (ws_ref[] = nothing)
+        end
+        return nothing
+    end
+    return done[] ? :done : (timed_out[] ? :timeout : :closed)
+end
+
+function _wait_for_polling(
+            job, ps::PollingStrategy;
+            wait_for_status::JobStatusEnum       = COMPLETED,
+            t0::Float64                          = time(),
+            eff_timeout::Union{Float64,Nothing}  = nothing,
+            on_status                            = nothing,
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient                  = default_client()
+        )::JobStatus
+    interval = ps.initial_interval
     while true
         st = job_status(job; scope = scope, client = client)
-        finished = !(st.status in WAITING_STATUS) ||
-            st.status == wait_for_status
-        if finished
-            if st.status in _TERMINAL_ERROR_STATUS &&
-               st.status != wait_for_status
-                detail = st.error_detail === nothing ?
-                    st.message : st.error_detail
-                throw(JobError(
-                    "Job $(job.id) finished with status $(st.status): $detail",
-                    st
-                ))
-            end
-            return st
+        on_status !== nothing && on_status(st)
+        if _is_wait_finished(st, wait_for_status)
+            return _check_terminal_status(job, st, wait_for_status)
         end
 
         if eff_timeout !== nothing && (time() - t0) >= eff_timeout
@@ -378,14 +471,215 @@ function wait_for(
         end
 
         max_iv = st.status == QUEUED ?
-            Float64(max_interval_queued) : Float64(max_interval_running)
+            ps.max_interval_queued : ps.max_interval_running
         wait_s = min(interval, max_iv)
         if eff_timeout !== nothing
             remaining = eff_timeout - (time() - t0)
             wait_s = min(wait_s, max(0.0, remaining))
         end
-        sleep_fn(wait_s)
-        interval = min(interval * Float64(backoff_factor), max_iv)
+        ps.sleep_fn(wait_s)
+        interval = min(interval * ps.backoff_factor, max_iv)
+    end
+end
+
+"""
+    wait_for(
+        job;
+        wait_for_status = COMPLETED, timeout = nothing,
+        strategy = nothing, on_status = nothing,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, scope = nothing, client = default_client()
+    ) -> JobStatus
+
+Wait for `job` to reach `wait_for_status` or a terminal state. Defaults to
+[`HybridStrategy`](@ref) (instant WebSocket push notifications with seamless
+fallback to exponential-backoff polling). Pass `on_status` to observe each
+[`JobStatus`](@ref) update as it arrives. Throws [`JobError`](@ref) on
+unexpected terminal failure states and [`JobTimeoutError`](@ref) if `timeout`
+seconds elapse.
+"""
+function wait_for(
+            job;
+            wait_for_status::JobStatusEnum                = COMPLETED,
+            timeout::Union{Real,Nothing}                  = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            on_status                                     = nothing,
+            initial_interval::Real                        = 1.0,
+            backoff_factor::Real                          = 1.5,
+            max_interval_queued::Real                     = 30.0,
+            max_interval_running::Real                    = 10.0,
+            sleep_fn                                      = sleep,
+            scope::Union{AbstractString,Nothing}          = nothing,
+            client::NexusClient = default_client()
+        )::JobStatus
+    eff_timeout = timeout === nothing ?
+        client.config.default_job_timeout : Float64(timeout)
+    eff_strategy = strategy === nothing ? HybridStrategy(;
+        initial_interval     = initial_interval,
+        backoff_factor       = backoff_factor,
+        max_interval_queued  = max_interval_queued,
+        max_interval_running = max_interval_running,
+        sleep_fn             = sleep_fn
+    ) : strategy
+    t0 = time()
+
+    if eff_strategy isa PollingStrategy
+        return _wait_for_polling(
+            job, eff_strategy;
+            wait_for_status = wait_for_status,
+            t0              = t0,
+            eff_timeout     = eff_timeout,
+            on_status       = on_status,
+            scope           = scope,
+            client          = client
+        )
+    elseif eff_strategy isa WebsocketStrategy
+        client.ws_transport === nothing && throw(ArgumentError(
+            "WebsocketStrategy requires a NexusClient with `ws_transport` " *
+            "configured."
+        ))
+        last_st = Ref{Union{JobStatus,Nothing}}(nothing)
+        deadline = eff_timeout === nothing ? nothing : t0 + eff_timeout
+        outcome = _ws_listen_statuses(
+            job;
+            deadline      = deadline,
+            ping_interval = eff_strategy.ping_interval,
+            scope         = scope,
+            client        = client
+        ) do st
+            last_st[] = st
+            on_status !== nothing && on_status(st)
+            return !_is_wait_finished(st, wait_for_status)
+        end
+        if outcome == :done
+            return _check_terminal_status(job, last_st[]::JobStatus, wait_for_status)
+        elseif outcome == :timeout
+            throw(JobTimeoutError(
+                "Timed out waiting for job $(job.id) after $(eff_timeout)s" *
+                (last_st[] === nothing ? "." :
+                    " (last status: $(last_st[].status)).")
+            ))
+        end
+        st = job_status(job; scope = scope, client = client)
+        on_status !== nothing && on_status(st)
+        if _is_wait_finished(st, wait_for_status)
+            return _check_terminal_status(job, st, wait_for_status)
+        end
+        throw(ResourceFetchFailed(
+            "WebSocket closed before job $(job.id) completed " *
+            "(last status: $(st.status))."
+        ))
+    else
+        hs = eff_strategy::HybridStrategy
+        if client.ws_transport !== nothing
+            last_st = Ref{Union{JobStatus,Nothing}}(nothing)
+            ws_deadline = eff_timeout === nothing ?
+                (t0 + hs.websocket_timeout) :
+                min(t0 + eff_timeout, t0 + hs.websocket_timeout)
+            outcome = try
+                _ws_listen_statuses(
+                    job;
+                    deadline      = ws_deadline,
+                    ping_interval = hs.ping_interval,
+                    scope         = scope,
+                    client        = client
+                ) do st
+                    last_st[] = st
+                    on_status !== nothing && on_status(st)
+                    return !_is_wait_finished(st, wait_for_status)
+                end
+            catch err
+                if err isa AuthenticationError || err isa JobError
+                    rethrow()
+                end
+                @debug(
+                    "WebSocket wait failed; falling back to polling.",
+                    job_id = job.id, exception = err
+                )
+                :error
+            end
+            if outcome == :done
+                return _check_terminal_status(
+                    job, last_st[]::JobStatus, wait_for_status
+                )
+            end
+            if eff_timeout !== nothing && (time() - t0) >= eff_timeout
+                st = job_status(job; scope = scope, client = client)
+                on_status !== nothing && on_status(st)
+                if _is_wait_finished(st, wait_for_status)
+                    return _check_terminal_status(job, st, wait_for_status)
+                end
+                throw(JobTimeoutError(
+                    "Timed out waiting for job $(job.id) after " *
+                    "$(eff_timeout)s (last status: $(st.status))."
+                ))
+            end
+        end
+        return _wait_for_polling(
+            job, hs.polling;
+            wait_for_status = wait_for_status,
+            t0              = t0,
+            eff_timeout     = eff_timeout,
+            on_status       = on_status,
+            scope           = scope,
+            client          = client
+        )
+    end
+end
+
+"""
+    watch_job(
+        job;
+        wait_for_status = COMPLETED, timeout = nothing,
+        strategy = nothing, raise_on_error = false,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, scope = nothing, client = default_client()
+    ) -> Channel{JobStatus}
+
+Return a `Channel{JobStatus}` streaming live status updates for `job` using
+[`wait_for`](@ref) (defaulting to [`HybridStrategy`](@ref)). When
+`raise_on_error = false` (default), terminal error states are yielded on the
+channel and the channel closes cleanly; set `raise_on_error = true` to raise
+[`JobError`](@ref) on failure.
+"""
+function watch_job(
+            job;
+            wait_for_status::JobStatusEnum                = COMPLETED,
+            timeout::Union{Real,Nothing}                  = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            raise_on_error::Bool                          = false,
+            initial_interval::Real                        = 1.0,
+            backoff_factor::Real                          = 1.5,
+            max_interval_queued::Real                     = 30.0,
+            max_interval_running::Real                    = 10.0,
+            sleep_fn                                      = sleep,
+            scope::Union{AbstractString,Nothing}          = nothing,
+            client::NexusClient                           = default_client()
+        )::Channel{JobStatus}
+    return Channel{JobStatus}(32) do ch
+        try
+            wait_for(
+                job;
+                wait_for_status      = wait_for_status,
+                timeout              = timeout,
+                strategy             = strategy,
+                on_status            = st -> put!(ch, st),
+                initial_interval     = initial_interval,
+                backoff_factor       = backoff_factor,
+                max_interval_queued  = max_interval_queued,
+                max_interval_running = max_interval_running,
+                sleep_fn             = sleep_fn,
+                scope                = scope,
+                client               = client
+            )
+        catch err
+            if err isa JobError && !raise_on_error
+                return nothing
+            end
+            rethrow()
+        end
     end
 end
 
@@ -886,6 +1180,7 @@ end
         name, optimisation_level = 2, skip_intermediate_circuits = true,
         project = nothing, timeout = nothing, description = "",
         properties = nothing, user_group = nothing, target_region = nothing,
+        strategy = nothing, on_status = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
         sleep_fn = sleep, scope = nothing, client = default_client()
@@ -906,6 +1201,8 @@ function compile_circuit(
             properties::Union{AbstractDict,Nothing} = nothing,
             user_group::Union{AbstractString,Nothing} = nothing,
             target_region::Union{AbstractString,Symbol,Nothing} = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            on_status                               = nothing,
             initial_interval::Real                  = 1.0,
             backoff_factor::Real                    = 1.5,
             max_interval_queued::Real               = 30.0,
@@ -943,6 +1240,8 @@ function compile_circuit(
     wait_for(
         job;
         timeout              = timeout,
+        strategy             = strategy,
+        on_status            = on_status,
         initial_interval     = initial_interval,
         backoff_factor       = backoff_factor,
         max_interval_queued  = max_interval_queued,
@@ -979,6 +1278,7 @@ end
         gpu_decoder_config = nothing, gpu_decoder_config_id = nothing,
         compiler_version = nothing, max_cost = nothing, n_qubits = nothing,
         target_region = nothing, user_group = nothing,
+        strategy = nothing, on_status = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
         sleep_fn = sleep, scope = nothing, client = default_client()
@@ -1013,6 +1313,8 @@ function execute(
             n_qubits                                = nothing,
             target_region::Union{AbstractString,Symbol,Nothing} = nothing,
             user_group::Union{AbstractString,Nothing} = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            on_status                               = nothing,
             initial_interval::Real                  = 1.0,
             backoff_factor::Real                    = 1.5,
             max_interval_queued::Real               = 30.0,
@@ -1059,6 +1361,8 @@ function execute(
     wait_for(
         job;
         timeout              = timeout,
+        strategy             = strategy,
+        on_status            = on_status,
         initial_interval     = initial_interval,
         backoff_factor       = backoff_factor,
         max_interval_queued  = max_interval_queued,
@@ -1121,91 +1425,257 @@ end
 """
     stream_results(
         job::ExecuteJobRef;
-        version = RESULT_DEFAULT, timeout = nothing,
+        version = RESULT_DEFAULT, timeout = nothing, strategy = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
         sleep_fn = sleep, scope = nothing, client = default_client()
     ) -> Channel{Tuple{Int,QsysResult}}
 
-Poll a multi-item [`ExecuteJobRef`](@ref) (one `GET /api/jobs/v1beta3/{id}` per
-poll) and yield `(item_index, QsysResult)` pairs over a `Channel` once each
-item reaches `COMPLETED`. Closes cleanly when the job reaches `COMPLETED`, or
-fails the channel with [`JobError`](@ref) / [`JobTimeoutError`](@ref) if an
-item or job fails or times out.
+Stream `(item_index, QsysResult)` pairs over a `Channel` as each item in a
+multi-item [`ExecuteJobRef`](@ref) reaches `COMPLETED`. Defaults to
+[`HybridStrategy`](@ref), using WebSocket push frames to wake snapshot fetches
+immediately when available and falling back to polling otherwise. Closes
+cleanly when the job reaches `COMPLETED`, or fails the channel with
+[`JobError`](@ref) / [`JobTimeoutError`](@ref) if an item or job fails or
+times out.
 """
 function stream_results(
             job::ExecuteJobRef;
-            version::Int                         = RESULT_DEFAULT,
-            timeout::Union{Real,Nothing}         = nothing,
-            initial_interval::Real               = 1.0,
-            backoff_factor::Real                 = 1.5,
-            max_interval_queued::Real            = 30.0,
-            max_interval_running::Real           = 10.0,
-            sleep_fn                             = sleep,
-            scope::Union{AbstractString,Nothing} = nothing,
+            version::Int                                  = RESULT_DEFAULT,
+            timeout::Union{Real,Nothing}                  = nothing,
+            strategy::Union{AbstractWaitStrategy,Nothing} = nothing,
+            initial_interval::Real                        = 1.0,
+            backoff_factor::Real                          = 1.5,
+            max_interval_queued::Real                     = 30.0,
+            max_interval_running::Real                    = 10.0,
+            sleep_fn                                      = sleep,
+            scope::Union{AbstractString,Nothing}          = nothing,
             client::NexusClient = default_client()
         )::Channel{Tuple{Int,QsysResult}}
     eff_timeout = timeout === nothing ?
         client.config.default_job_timeout : Float64(timeout)
+    eff_strategy = strategy === nothing ? HybridStrategy(;
+        initial_interval     = initial_interval,
+        backoff_factor       = backoff_factor,
+        max_interval_queued  = max_interval_queued,
+        max_interval_running = max_interval_running,
+        sleep_fn             = sleep_fn
+    ) : strategy
+    ps = if eff_strategy isa PollingStrategy
+        eff_strategy
+    elseif eff_strategy isa HybridStrategy
+        eff_strategy.polling
+    else
+        PollingStrategy(;
+            initial_interval     = initial_interval,
+            backoff_factor       = backoff_factor,
+            max_interval_queued  = max_interval_queued,
+            max_interval_running = max_interval_running,
+            sleep_fn             = sleep_fn
+        )
+    end
+    use_ws = !(eff_strategy isa PollingStrategy) &&
+        client.ws_transport !== nothing
+
     return Channel{Tuple{Int,QsysResult}}() do ch
         t0 = time()
-        interval = Float64(initial_interval)
+        interval = ps.initial_interval
         emitted = Set{Int}()
-        while true
-            st, refs = _fetch_execute_job_snapshot(
-                job; allow_incomplete = true, scope = scope, client = client
-            )
-            for (idx, r) in enumerate(refs)
-                ist = r.last_status_detail
-                if ist.status in _TERMINAL_ERROR_STATUS
-                    detail = ist.error_detail === nothing ?
-                        ist.message : ist.error_detail
-                    throw(JobError(
-                        "Job $(job.id) item $idx finished with status " *
-                        "$(ist.status): $detail",
-                        ist
-                    ))
-                end
-                if r isa ExecutionResultRef &&
-                   ist.status == COMPLETED &&
-                   !(idx in emitted)
-                    res = download_result(
-                        r; version = version, scope = scope, client = client
+        ws_active = use_ws
+        wakeup = use_ws ? Channel{Symbol}(16) : nothing
+        ws_ref = Ref{Any}(nothing)
+        stop_ws = Threads.Atomic{Bool}(false)
+        ws_task = nothing
+        if use_ws
+            ws_deadline = if eff_strategy isa WebsocketStrategy
+                eff_timeout === nothing ? nothing : t0 + eff_timeout
+            else
+                hs = eff_strategy::HybridStrategy
+                eff_timeout === nothing ?
+                    (t0 + hs.websocket_timeout) :
+                    min(t0 + eff_timeout, t0 + hs.websocket_timeout)
+            end
+            ws_ping = eff_strategy isa WebsocketStrategy ?
+                eff_strategy.ping_interval :
+                (eff_strategy::HybridStrategy).ping_interval
+            wk = wakeup::Channel{Symbol}
+            ws_task = @async begin
+                try
+                    _ws_listen_statuses(
+                        job;
+                        deadline      = ws_deadline,
+                        ping_interval = ws_ping,
+                        scope         = scope,
+                        client        = client,
+                        ws_ref        = ws_ref,
+                        stop_flag     = stop_ws
+                    ) do _st
+                        if isopen(wk) && Base.n_avail(wk) == 0
+                            try
+                                put!(wk, :event)
+                            catch
+                            end
+                        end
+                        return !stop_ws[]
+                    end
+                catch err
+                    if err isa AuthenticationError && isopen(wk)
+                        try
+                            close(wk, err)
+                        catch
+                        end
+                        return nothing
+                    end
+                    @debug(
+                        "WebSocket wakeup stream ended; falling back.",
+                        job_id = job.id, exception = err
                     )
-                    put!(ch, (idx, res))
-                    push!(emitted, idx)
+                finally
+                    if isopen(wk)
+                        try
+                            put!(wk, :closed)
+                        catch
+                        end
+                    end
                 end
+                return nothing
             end
+        end
 
-            if !(st.status in WAITING_STATUS)
-                if st.status in _TERMINAL_ERROR_STATUS
-                    detail = st.error_detail === nothing ?
-                        st.message : st.error_detail
-                    throw(JobError(
-                        "Job $(job.id) finished with status $(st.status): " *
-                        "$detail",
-                        st
+        try
+            while true
+                st, refs = _fetch_execute_job_snapshot(
+                    job; allow_incomplete = true,
+                    scope = scope, client = client
+                )
+                for (idx, r) in enumerate(refs)
+                    ist = r.last_status_detail
+                    if ist.status in _TERMINAL_ERROR_STATUS
+                        detail = ist.error_detail === nothing ?
+                            ist.message : ist.error_detail
+                        throw(JobError(
+                            "Job $(job.id) item $idx finished with status " *
+                            "$(ist.status): $detail",
+                            ist
+                        ))
+                    end
+                    if r isa ExecutionResultRef &&
+                       ist.status == COMPLETED &&
+                       !(idx in emitted)
+                        res = download_result(
+                            r; version = version, scope = scope, client = client
+                        )
+                        put!(ch, (idx, res))
+                        push!(emitted, idx)
+                    end
+                end
+
+                if !(st.status in WAITING_STATUS)
+                    if st.status in _TERMINAL_ERROR_STATUS
+                        detail = st.error_detail === nothing ?
+                            st.message : st.error_detail
+                        throw(JobError(
+                            "Job $(job.id) finished with status " *
+                            "$(st.status): $detail",
+                            st
+                        ))
+                    end
+                    break
+                end
+
+                if eff_timeout !== nothing && (time() - t0) >= eff_timeout
+                    throw(JobTimeoutError(
+                        "Timed out streaming job $(job.id) after " *
+                        "$(eff_timeout)s (last status: $(st.status))."
                     ))
                 end
-                break
-            end
 
-            if eff_timeout !== nothing && (time() - t0) >= eff_timeout
-                throw(JobTimeoutError(
-                    "Timed out streaming job $(job.id) after " *
-                    "$(eff_timeout)s (last status: $(st.status))."
-                ))
-            end
+                max_iv = st.status == QUEUED ?
+                    ps.max_interval_queued : ps.max_interval_running
+                wait_s = min(interval, max_iv)
+                if eff_timeout !== nothing
+                    remaining = eff_timeout - (time() - t0)
+                    wait_s = min(wait_s, max(0.0, remaining))
+                end
 
-            max_iv = st.status == QUEUED ?
-                Float64(max_interval_queued) : Float64(max_interval_running)
-            wait_s = min(interval, max_iv)
-            if eff_timeout !== nothing
-                remaining = eff_timeout - (time() - t0)
-                wait_s = min(wait_s, max(0.0, remaining))
+                if ws_active
+                    wk = wakeup::Channel{Symbol}
+                    timer = Timer(wait_s) do _
+                        if isopen(wk) && Base.n_avail(wk) == 0
+                            try
+                                put!(wk, :timer)
+                            catch
+                            end
+                        end
+                    end
+                    sig = try
+                        take!(wk)
+                    finally
+                        close(timer)
+                    end
+                    while isready(wk)
+                        extra = take!(wk)
+                        if extra == :closed
+                            sig = :closed
+                        end
+                    end
+                    if sig == :closed
+                        ws_active = false
+                        if eff_strategy isa WebsocketStrategy
+                            st2, refs2 = _fetch_execute_job_snapshot(
+                                job; allow_incomplete = true,
+                                scope = scope, client = client
+                            )
+                            for (idx, r) in enumerate(refs2)
+                                ist = r.last_status_detail
+                                if ist.status in _TERMINAL_ERROR_STATUS
+                                    detail = ist.error_detail === nothing ?
+                                        ist.message : ist.error_detail
+                                    throw(JobError(
+                                        "Job $(job.id) item $idx finished " *
+                                        "with status $(ist.status): $detail",
+                                        ist
+                                    ))
+                                end
+                                if r isa ExecutionResultRef &&
+                                   ist.status == COMPLETED &&
+                                   !(idx in emitted)
+                                    res = download_result(
+                                        r; version = version,
+                                        scope = scope, client = client
+                                    )
+                                    put!(ch, (idx, res))
+                                    push!(emitted, idx)
+                                end
+                            end
+                            if !(st2.status in WAITING_STATUS)
+                                if st2.status in _TERMINAL_ERROR_STATUS
+                                    detail = st2.error_detail === nothing ?
+                                        st2.message : st2.error_detail
+                                    throw(JobError(
+                                        "Job $(job.id) finished with status " *
+                                        "$(st2.status): $detail",
+                                        st2
+                                    ))
+                                end
+                                break
+                            end
+                            throw(ResourceFetchFailed(
+                                "WebSocket closed before job $(job.id) " *
+                                "completed (last status: $(st2.status))."
+                            ))
+                        end
+                    end
+                else
+                    ps.sleep_fn(wait_s)
+                end
+                interval = min(interval * ps.backoff_factor, max_iv)
             end
-            sleep_fn(wait_s)
-            interval = min(interval * Float64(backoff_factor), max_iv)
+        finally
+            stop_ws[] = true
+            wakeup !== nothing && close(wakeup)
+            _ws_close_safe(ws_ref[])
+            ws_task !== nothing && yield()
         end
     end
 end

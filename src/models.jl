@@ -973,3 +973,138 @@ function Base.show(io::IO, d::Device)
         "nexus_hosted=$(d.nexus_hosted))"
     )
 end
+
+# ---------------------------------------------------------------------------
+# Wait Strategies (used by `wait_for`, `watch_job`, and `stream_results`)
+# ---------------------------------------------------------------------------
+
+"""
+    AbstractWaitStrategy
+
+Abstract supertype for job-monitoring strategies passed to [`wait_for`](@ref),
+[`watch_job`](@ref), and [`stream_results`](@ref).
+"""
+abstract type AbstractWaitStrategy end
+
+"""
+    PollingStrategy(;
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep
+    )
+
+Monitor job status using adaptive exponential-backoff HTTP polling.
+"""
+struct PollingStrategy <: AbstractWaitStrategy
+    initial_interval::Float64
+    backoff_factor::Float64
+    max_interval_queued::Float64
+    max_interval_running::Float64
+    sleep_fn::Any
+end
+
+function PollingStrategy(;
+            initial_interval::Real     = 1.0,
+            backoff_factor::Real       = 1.5,
+            max_interval_queued::Real  = 30.0,
+            max_interval_running::Real = 10.0,
+            sleep_fn                   = sleep
+        )
+    ii = Float64(initial_interval)
+    bf = Float64(backoff_factor)
+    mq = Float64(max_interval_queued)
+    mr = Float64(max_interval_running)
+    ii >= 0 || throw(ArgumentError(
+        "initial_interval must be >= 0, got $ii"
+    ))
+    bf >= 1.0 || throw(ArgumentError(
+        "backoff_factor must be >= 1.0, got $bf"
+    ))
+    mq >= 0 || throw(ArgumentError(
+        "max_interval_queued must be >= 0, got $mq"
+    ))
+    mr >= 0 || throw(ArgumentError(
+        "max_interval_running must be >= 0, got $mr"
+    ))
+    return PollingStrategy(ii, bf, mq, mr, sleep_fn)
+end
+
+"""
+    WebsocketStrategy(; ping_interval = 30.0)
+
+Monitor job status via instant push notifications over
+`ws(s)://.../api/jobs/v1beta3/{id}/attributes/status/ws` with no polling
+fallback. Sends periodic WebSocket pings every `ping_interval` seconds (set
+`nothing` to disable).
+"""
+struct WebsocketStrategy <: AbstractWaitStrategy
+    ping_interval::Union{Float64,Nothing}
+end
+
+function WebsocketStrategy(;
+            ping_interval::Union{Real,Nothing} = 30.0
+        )
+    pi = if ping_interval === nothing
+        nothing
+    else
+        val = Float64(ping_interval)
+        val > 0 || throw(ArgumentError(
+            "ping_interval must be > 0, got $val"
+        ))
+        val
+    end
+    return WebsocketStrategy(pi)
+end
+
+"""
+    HybridStrategy(;
+        websocket_timeout = 600.0, polling = nothing,
+        initial_interval = 1.0, backoff_factor = 1.5,
+        max_interval_queued = 30.0, max_interval_running = 10.0,
+        sleep_fn = sleep, ping_interval = 30.0
+    )
+
+Default monitoring strategy (matching Python `qnexus`): listens on the job's
+WebSocket status stream for up to `websocket_timeout` seconds for instant push
+notifications, then seamlessly falls back to [`PollingStrategy`](@ref) if the
+socket times out, disconnects, fails upgrade, or no WebSocket transport is
+configured (e.g., HTTP-only mock clients).
+"""
+struct HybridStrategy <: AbstractWaitStrategy
+    websocket_timeout::Float64
+    polling::PollingStrategy
+    ping_interval::Union{Float64,Nothing}
+end
+
+function HybridStrategy(;
+            websocket_timeout::Real                  = 600.0,
+            polling::Union{PollingStrategy,Nothing}  = nothing,
+            initial_interval::Real                   = 1.0,
+            backoff_factor::Real                     = 1.5,
+            max_interval_queued::Real                = 30.0,
+            max_interval_running::Real               = 10.0,
+            sleep_fn                                 = sleep,
+            ping_interval::Union{Real,Nothing}       = 30.0
+        )
+    wt = Float64(websocket_timeout)
+    wt > 0 || throw(ArgumentError(
+        "websocket_timeout must be > 0, got $wt"
+    ))
+    pi = if ping_interval === nothing
+        nothing
+    else
+        val = Float64(ping_interval)
+        val > 0 || throw(ArgumentError(
+            "ping_interval must be > 0, got $val"
+        ))
+        val
+    end
+    ps = polling === nothing ? PollingStrategy(;
+        initial_interval     = initial_interval,
+        backoff_factor       = backoff_factor,
+        max_interval_queued  = max_interval_queued,
+        max_interval_running = max_interval_running,
+        sleep_fn             = sleep_fn
+    ) : polling
+    return HybridStrategy(wt, ps, pi)
+end

@@ -255,6 +255,28 @@ function base_url(cfg::NexusConfig)
     return "$(cfg.protocol)://$(cfg.domain):$(cfg.port)"
 end
 
+"""
+    ws_url(cfg::NexusConfig) -> String
+
+Return the WebSocket base URL for `cfg` (`https` → `wss`, `http` → `ws`),
+omitting default ports (`443` for `wss` and `80` for `ws`).
+"""
+function ws_url(cfg::NexusConfig)::String
+    scheme = if cfg.protocol == "https"
+        "wss"
+    elseif cfg.protocol == "http"
+        "ws"
+    else
+        cfg.protocol
+    end
+    is_default = (scheme == "wss" && cfg.port == 443) ||
+        (scheme == "ws" && cfg.port == 80)
+    if is_default
+        return "$(scheme)://$(cfg.domain)"
+    end
+    return "$(scheme)://$(cfg.domain):$(cfg.port)"
+end
+
 function _is_managed_token_env()
     val = get(ENV, "NEXUS_MANAGED_TOKENS", "")
     return !isempty(val)

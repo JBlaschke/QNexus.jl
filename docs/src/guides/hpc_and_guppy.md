@@ -18,7 +18,21 @@ and metadata properties:
 - [`with_batch`](@ref): group sequential `HeliosConfig` / `QuantinuumConfig`
   jobs under a shared batch UUID and optional `max_batch_cost`.
 
-## Job Checkpointing, Async & Streaming
+## Real-Time Push Notifications, Checkpointing, Async & Streaming
+
+[`wait_for`](@ref) defaults to [`HybridStrategy`](@ref), opening
+`wss://.../api/jobs/v1beta3/{id}/attributes/status/ws` via `HTTP.WebSockets`
+for instant updates (up to `websocket_timeout = 600.0` s) and falling back to
+[`PollingStrategy`](@ref) if the socket times out, drops, or fails upgrade on
+a restrictive HPC proxy. Pass `strategy = WebsocketStrategy()` to require push
+only, `strategy = PollingStrategy()` to disable WebSockets, or
+`on_status = st -> @info st` to log live transitions:
+
+```julia
+for st in watch_job(job)
+    @info "Job update" status = st.status queue_position = st.queue_position
+end
+```
 
 For Slurm workflows whose walltime may expire while jobs sit in hardware queues:
 
@@ -36,8 +50,9 @@ For concurrent submission and incremental batch retrieval:
 
 - [`execute_async`](@ref) snapshots the caller's task-local client and context
   and returns a `Task`.
-- [`stream_results`](@ref) yields `(item_index, QsysResult)` pairs over a
-  `Channel` as individual batch items complete.
+- [`stream_results`](@ref) wakes immediately on WebSocket status frames and
+  yields `(item_index, QsysResult)` pairs over a `Channel` as individual batch
+  items complete (falling back to polling under [`HybridStrategy`](@ref)).
 
 ## WASM Modules & GPU Decoders
 
