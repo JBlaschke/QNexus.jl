@@ -488,8 +488,15 @@ function with_context(
             (batch_id isa UUID ? batch_id : UUID(String(batch_id)))
     end
     if max_batch_cost !== missing
-        ctx.max_batch_cost = max_batch_cost === nothing ?
-            nothing : Float64(max_batch_cost)
+        if max_batch_cost === nothing
+            ctx.max_batch_cost = nothing
+        else
+            val = Float64(max_batch_cost)
+            val <= 0 && throw(ArgumentError(
+                "max_batch_cost must be > 0, got $val"
+            ))
+            ctx.max_batch_cost = val
+        end
     end
     return _run_with_context(f, ctx)
 end
@@ -500,7 +507,9 @@ end
 Run `f` inside a task-local hardware batching session. Generates a fresh batch
 UUID when `batch_id === nothing`, automatically enables `attempt_batching` and
 attaches `batch_id` / `max_batch_cost` to `HeliosConfig` and `QuantinuumConfig`
-jobs submitted within the block that do not specify an explicit `batch_id`.
+execution jobs submitted within the block that do not specify an explicit
+`batch_id`. When re-entering the same `batch_id` without specifying
+`max_batch_cost`, the enclosing `max_batch_cost` is preserved.
 
 Supports both `with_batch() do ... end` and `with_batch() do bid ... end`.
 """
@@ -509,10 +518,20 @@ function with_batch(
             batch_id::Union{UUID,AbstractString,Nothing} = nothing,
             max_batch_cost::Union{Real,Nothing}          = nothing
         )
+    ctx = _copy_context(_current_context())
     bid = batch_id === nothing ? uuid4() :
         (batch_id isa UUID ? batch_id : UUID(String(batch_id)))
-    mbc = max_batch_cost === nothing ? nothing : Float64(max_batch_cost)
-    ctx = _copy_context(_current_context())
+    mbc = if max_batch_cost !== nothing
+        val = Float64(max_batch_cost)
+        val <= 0 && throw(ArgumentError(
+            "max_batch_cost must be > 0, got $val"
+        ))
+        val
+    elseif batch_id !== nothing && bid == ctx.batch_id
+        ctx.max_batch_cost
+    else
+        nothing
+    end
     ctx.batch_id = bid
     ctx.max_batch_cost = mbc
     runner = () -> applicable(f, bid) ? f(bid) : f()

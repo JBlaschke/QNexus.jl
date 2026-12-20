@@ -10,10 +10,12 @@ makedocs(;
     repo      = Documenter.Remotes.GitHub("JBlaschke", "QNexus.jl"),
     checkdocs = :exports,
     format    = Documenter.HTML(;
-        prettyurls = get(ENV, "CI", "false") == "true",
-        canonical  = "https://JBlaschke.github.io/QNexus.jl",
-        edit_link  = "main",
-        assets     = String[]
+        prettyurls          = get(ENV, "CI", "false") == "true",
+        canonical           = "https://JBlaschke.github.io/QNexus.jl",
+        edit_link           = "main",
+        size_threshold_warn = 250 * 1024,
+        size_threshold      = 500 * 1024,
+        assets              = String[]
     ),
     pages = [
         "Home" => "index.md",

@@ -1423,7 +1423,7 @@ end
         @test jrefs_inc[2] isa IncompleteJobItemRef
 
         # Direct call returning IncompleteJobItemRef without waiting
-        stream_poll[] = 0
+        stream_poll[] = 10
         job = start_execute_job(
             [href1, href1], 10, HeliosConfig(; system_name = "Helios-1E");
             name = "st-job", project = proj, client = cl
@@ -1568,7 +1568,7 @@ end
                     Dict("data" => make_ann_obj("circuit", circ_id, "c1-u", circ_dict))
                 )
             # WASM
-            elseif method == "POST" && uri.path == "/api/wasm/v1beta2"
+            elseif method == "POST" && uri.path == "/api/wasm_modules/v1beta"
                 return json_resp(
                     201,
                     Dict(
@@ -1577,7 +1577,7 @@ end
                         )
                     )
                 )
-            elseif method == "GET" && uri.path == "/api/wasm/v1beta2/$wasm_id"
+            elseif method == "GET" && uri.path == "/api/wasm_modules/v1beta/$wasm_id"
                 return json_resp(
                     200,
                     Dict(
@@ -1744,6 +1744,537 @@ end
 
         # Aqua quality assurance
         Aqua.test_all(QNexus)
+    end
+
+    @testset "Follow-Up Review Regression Tests" begin
+        proj_id = uuid4()
+        circ_id = uuid4()
+        comp_id = uuid4()
+        out_cid = uuid4()
+        cjob_id = uuid4()
+        ejob_id = uuid4()
+        hugr_id = uuid4()
+        wasm_id = uuid4()
+        gpu_id  = uuid4()
+        res_id1 = uuid4()
+        res_id2 = uuid4()
+        proj = ProjectRef(proj_id, Annotations(; name = "p-reg"), nothing, false)
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false, max_retries = 2,
+            retry_backoff = 0.0
+        )
+
+        # 1. stream_results: single-GET polling, waits for COMPLETED before
+        # emitting items that already have result_id while RUNNING, and throws
+        # JobError on failed items.
+        spoll = Ref(0)
+        job_gets = Ref(0)
+        status_gets = Ref(0)
+        res1_fetches = Ref(0)
+        stream_tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            q = URIs.queryparams(uri)
+            if method == "POST" && uri.path == "/api/jobs/v1beta3"
+                return json_resp(202, Dict(
+                    "data" => make_job_data(ejob_id, proj_id, "SUBMITTED")
+                ))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$ejob_id/attributes/status"
+                status_gets[] += 1
+                st = spoll[] >= 3 ? "COMPLETED" : "RUNNING"
+                return json_resp(200, Dict("status" => st, "message" => st))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$ejob_id"
+                job_gets[] += 1
+                spoll[] += 1
+                if spoll[] == 1
+                    item1 = Dict(
+                        "program_id" => string(hugr_id), "result_id" => string(res_id1),
+                        "result_type" => "QSYS", "item_id" => 1,
+                        "status" => Dict("status" => "RUNNING", "message" => "partial")
+                    )
+                    item2 = Dict(
+                        "program_id" => string(hugr_id), "item_id" => 2,
+                        "status" => Dict("status" => "QUEUED", "message" => "waiting")
+                    )
+                    return json_resp(200, Dict(
+                        "data" => make_job_data(ejob_id, proj_id, "RUNNING"; items = [item1, item2])
+                    ))
+                elseif spoll[] == 2
+                    item1 = Dict(
+                        "program_id" => string(hugr_id), "result_id" => string(res_id1),
+                        "result_type" => "QSYS", "item_id" => 1,
+                        "status" => Dict("status" => "COMPLETED", "message" => "done")
+                    )
+                    item2 = Dict(
+                        "program_id" => string(hugr_id), "item_id" => 2,
+                        "status" => Dict("status" => "RUNNING", "message" => "running")
+                    )
+                    return json_resp(200, Dict(
+                        "data" => make_job_data(ejob_id, proj_id, "RUNNING"; items = [item1, item2])
+                    ))
+                else
+                    item1 = Dict(
+                        "program_id" => string(hugr_id), "result_id" => string(res_id1),
+                        "result_type" => "QSYS", "item_id" => 1,
+                        "status" => Dict("status" => "COMPLETED", "message" => "done")
+                    )
+                    item2 = Dict(
+                        "program_id" => string(hugr_id), "result_id" => string(res_id2),
+                        "result_type" => "QSYS", "item_id" => 2,
+                        "status" => Dict("status" => "COMPLETED", "message" => "done")
+                    )
+                    return json_resp(200, Dict(
+                        "data" => make_job_data(ejob_id, proj_id, "COMPLETED"; items = [item1, item2])
+                    ))
+                end
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id1"
+                res1_fetches[] += 1
+                if get(q, "chunk_number", "0") == "0"
+                    return json_resp(200, Dict(
+                        "data" => Dict(
+                            "id" => string(res_id1), "type" => "partialqsysresult",
+                            "attributes" => Dict("results" => [[["c", 0]], [["c", 1]]])
+                        )
+                    ))
+                end
+                return json_resp(404, Dict("error" => "done"))
+            elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id2"
+                if get(q, "chunk_number", "0") == "0"
+                    return json_resp(200, Dict(
+                        "data" => Dict(
+                            "id" => string(res_id2), "type" => "partialqsysresult",
+                            "attributes" => Dict("results" => [[["c", 1]]])
+                        )
+                    ))
+                end
+                return json_resp(404, Dict("error" => "done"))
+            end
+            return json_resp(404, Dict("error" => "nope"))
+        end
+        scl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = stream_tr, load_tokens = false
+        )
+        ejob = ExecuteJobRef(
+            ejob_id, Annotations(; name = "stream-reg", created = DateTime(2026, 10, 23, 12, 0, 0),
+                modified = DateTime(2026, 10, 23, 12, 5, 0)),
+            RUNNING, "running",
+            JobStatus(RUNNING, "running", nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing),
+            proj, nothing
+        )
+        items_out = collect(stream_results(ejob; sleep_fn = _ -> nothing, client = scl))
+        @test status_gets[] == 0
+        @test job_gets[] == 3
+        @test res1_fetches[] == 2  # chunk 0 + 404 once (not fetched during RUNNING)
+        @test length(items_out) == 2
+        @test length(items_out[1][2]) == 2
+        @test length(items_out[2][2]) == 1
+
+        # Item finishing in ERROR without result_id raises JobError
+        err_tr = (method, url, headers, body) -> begin
+            item = Dict(
+                "program_id" => string(hugr_id), "item_id" => 1,
+                "status" => Dict("status" => "ERROR", "message" => "boom", "error_detail" => "bad gate")
+            )
+            return json_resp(200, Dict(
+                "data" => make_job_data(ejob_id, proj_id, "RUNNING"; items = [item])
+            ))
+        end
+        err_cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = err_tr, load_tokens = false
+        )
+        err_thrown = try
+            collect(stream_results(ejob; sleep_fn = _ -> nothing, client = err_cl))
+            nothing
+        catch e
+            e
+        end
+        @test err_thrown isa TaskFailedException
+        @test err_thrown.task.exception isa JobError
+
+        # 2. Safe filepath checks: long inline JSON/config strings and NUL bytes
+        long_pad = repeat("a", 600)
+        long_circ_json = JSON.json(Dict(
+            "qubits" => Any[], "bits" => Any[], "commands" => Any[],
+            "name" => long_pad
+        ))
+        @test sizeof(long_circ_json) > 500
+        long_yaml = "decoders: [{id: 0, note: \"" * long_pad * "\"}]"
+        @test !QNexus._is_existing_filepath(long_circ_json)
+        @test !QNexus._is_existing_filepath("bad\0path.hugr")
+        @test_throws ArgumentError to_hugr_bytes(long_pad)
+        @test_throws ArgumentError to_wasm_bytes("bad\0path.wasm")
+
+        # 3. Compilation wire protocol (/api/compilations/v1beta3) & compile_circuit
+        seen_update_queries = Dict{String,String}()
+        seen_compile_body = Ref{Any}(nothing)
+        page_hits = Ref(0)
+        reg_tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            b = isempty(body) ? nothing : JSON.parse(String(copy(body)))
+            if method == "POST" && uri.path == "/api/circuits/v1beta2"
+                return json_resp(201, Dict(
+                    "data" => Dict(
+                        "type" => "circuit", "id" => string(circ_id),
+                        "attributes" => Dict(
+                            "name" => b["data"]["attributes"]["name"],
+                            "properties" => Dict("p" => 1),
+                            "contents" => b["data"]["attributes"]["contents"],
+                            "timestamps" => SAMPLE_TS
+                        )
+                    )
+                ))
+            elseif method == "POST" && uri.path == "/api/gpu_decoder_configs/v1beta"
+                return json_resp(201, Dict(
+                    "data" => Dict(
+                        "type" => "gpu_decoder_config", "id" => string(gpu_id),
+                        "attributes" => Dict(
+                            "name" => "g-long", "properties" => Dict(),
+                            "contents" => b["data"]["attributes"]["contents"],
+                            "timestamps" => SAMPLE_TS
+                        )
+                    )
+                ))
+            elseif method == "POST" && uri.path == "/api/jobs/v1beta3"
+                seen_compile_body[] = b
+                return json_resp(202, Dict(
+                    "data" => make_job_data(cjob_id, proj_id, "SUBMITTED"; job_type = "compile")
+                ))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$cjob_id/attributes/status"
+                return json_resp(200, Dict("status" => "COMPLETED", "message" => "ok"))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$cjob_id"
+                item = Dict(
+                    "program_id"     => string(circ_id),
+                    "compilation_id" => string(comp_id),
+                    "item_id"        => 1,
+                    "status"         => Dict("status" => "COMPLETED", "message" => "ok")
+                )
+                return json_resp(200, Dict(
+                    "data" => make_job_data(
+                        cjob_id, proj_id, "COMPLETED";
+                        items = [item], job_type = "compile"
+                    )
+                ))
+            elseif method == "GET" && uri.path == "/api/compilations/v1beta3/$comp_id"
+                return json_resp(200, Dict(
+                    "data" => Dict(
+                        "type" => "compilation", "id" => string(comp_id),
+                        "relationships" => Dict(
+                            "output_circuit" => Dict(
+                                "data" => Dict("type" => "circuit", "id" => string(out_cid))
+                            )
+                        )
+                    ),
+                    "included" => [
+                        Dict(
+                            "type" => "circuit", "id" => string(out_cid),
+                            "attributes" => Dict(
+                                "name" => "compiled-out", "properties" => Dict(),
+                                "timestamps" => SAMPLE_TS
+                            )
+                        )
+                    ]
+                ))
+            elseif method == "PATCH"
+                seen_update_queries[uri.path] = uri.query
+                typ = occursin("hugr", uri.path) ? "hugr" :
+                    occursin("circuits", uri.path) ? "circuit" :
+                    occursin("wasm_modules", uri.path) ? "wasm_module" :
+                    "gpu_decoder_config"
+                id_str = split(uri.path, '/')[end]
+                return json_resp(200, Dict(
+                    "data" => Dict(
+                        "type" => typ, "id" => id_str,
+                        "attributes" => Dict(
+                            "name" => "u", "properties" => Dict(),
+                            "timestamps" => SAMPLE_TS
+                        )
+                    )
+                ))
+            elseif method == "GET" && uri.path == "/api/projects/v1beta2"
+                page_hits[] += 1
+                return json_resp(200, Dict(
+                    "data" => [make_project_data(uuid4(), "p1"), make_project_data(uuid4(), "p2")],
+                    "links" => Dict("next" => nothing)
+                ))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3"
+                page_hits[] += 1
+                return json_resp(200, Dict(
+                    "data" => [make_job_data(uuid4(), proj_id, "COMPLETED")],
+                    "links" => Dict("next" => "")
+                ))
+            end
+            return json_resp(404, Dict("error" => "nope $method $(uri.path)"))
+        end
+        rcl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = reg_tr, load_tokens = false
+        )
+
+        # Inline >500-byte JSON and single-line YAML do not throw ENAMETOOLONG
+        cref_long = upload_circuit(long_circ_json; name = "long", project = proj, client = rcl)
+        @test cref_long.id == circ_id
+        gref_long = upload_gpu_decoder_config(long_yaml; name = "g-long", project = proj, client = rcl)
+        @test gref_long.id == gpu_id
+
+        # compile_circuit inside with_batch does NOT inject batch_id,
+        # and resolves compilation_id via /api/compilations/v1beta3
+        compiled_out = with_batch(; max_batch_cost = 25.0) do bid
+            @test_throws ArgumentError with_batch(; max_batch_cost = 0) do
+            end
+            with_batch(; batch_id = bid) do
+                @test get_active_max_batch_cost() == 25.0
+                compile_circuit(
+                    cref_long, QuantinuumConfig(; device_name = "H2-1E");
+                    name = "cmp-reg", project = proj,
+                    sleep_fn = _ -> nothing, client = rcl
+                )
+            end
+        end
+        @test compiled_out.id == out_cid
+        @test compiled_out.annotations.name == "compiled-out"
+        comp_bc = seen_compile_body[]["data"]["attributes"]["definition"]["backend_config"]
+        @test comp_bc["attempt_batching"] == false
+        @test !haskey(comp_bc, "batch_id")
+
+        # 4. Heterogeneous df(...) and empty result union schema
+        st_done = JobStatus(COMPLETED, "ok", nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, 1.0)
+        st_run = JobStatus(RUNNING, "busy", nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing)
+        er = ExecutionResultRef(uuid4(), "e1", 1, Annotations(), proj, "QSYS", 1.0, st_done)
+        ir = IncompleteJobItemRef("e2", 2, Annotations(), proj, "hugr", string(hugr_id), RUNNING, "busy", st_run)
+        mixed_t = df(Union{ExecutionResultRef,IncompleteJobItemRef}[er, ir])
+        @test length(mixed_t) == 2
+        @test mixed_t.id == [er.id, nothing]
+        @test mixed_t.program_id == [nothing, string(hugr_id)]
+        @test size(DataFrame(mixed_t)) == (2, length(propertynames(mixed_t)))
+        @test !isempty(propertynames(df(Union{ExecutionResultRef,IncompleteJobItemRef}[])))
+        @test !isempty(propertynames(df(Union{CompilationResultRef,IncompleteJobItemRef}[])))
+
+        # 5. Auth retry on refresh, missing myqos_id, and is_logged_in isolation
+        ref_attempts = Ref(0)
+        auth_tr = (method, url, headers, body) -> begin
+            ref_attempts[] += 1
+            if ref_attempts[] == 1
+                return json_resp(503, Dict("error" => "transient"))
+            elseif ref_attempts[] == 2
+                return json_resp(200, Dict("ok" => true); headers = ["Set-Cookie" => "myqos_id=ok-id"])
+            end
+            return json_resp(200, Dict("ok" => true))  # missing myqos_id
+        end
+        acl = NexusClient(; config = cfg, transport = auth_tr, load_tokens = false)
+        login_with_token("oat-r"; retry_sleep_fn = _ -> nothing, client = acl)
+        @test ref_attempts[] == 2
+        @test acl.access_token == "ok-id"
+        @test_throws AuthenticationError QNexus._refresh_access_token!(
+            acl, "ok-id"; retry_sleep_fn = _ -> nothing
+        )
+        empty_mem_cl = NexusClient(;
+            config = cfg, transport = auth_tr, load_tokens = false,
+            in_memory_tokens = true
+        )
+        @test is_logged_in(; client = empty_mem_cl) == false
+
+        # 6. Checkpointing timestamps & CompileJobRef resume_job
+        mktempdir() do dir
+            cp = joinpath(dir, "ejob.json")
+            save_job_ref(cp, ejob)
+            ejob_loaded = load_job_ref(cp)
+            @test ejob_loaded.annotations.created == DateTime(2026, 10, 23, 12, 0, 0)
+            @test ejob_loaded.annotations.modified == DateTime(2026, 10, 23, 12, 5, 0)
+
+            cjob_ref = CompileJobRef(
+                cjob_id, Annotations(; name = "cjob"), COMPLETED, "ok",
+                st_done, proj, nothing
+            )
+            ccp = joinpath(dir, "cjob.json")
+            save_job_ref(ccp, cjob_ref)
+            resumed_c = resume_job(ccp; sleep_fn = _ -> nothing, client = rcl)
+            @test length(resumed_c) == 1 && resumed_c[1].id == out_cid
+        end
+
+        # 7. execute_async with explicit client does not initialize _DEFAULT_CLIENT[]
+        old_def = QNexus._DEFAULT_CLIENT[]
+        try
+            QNexus._DEFAULT_CLIENT[] = nothing
+            href_reg = HUGRRef(hugr_id, Annotations(; name = "h"), proj)
+            spoll[] = 10
+            t_exp = execute_async(
+                href_reg, 1, HeliosConfig(; system_name = "Helios-1E");
+                name = "ea", project = proj, sleep_fn = _ -> nothing, client = scl
+            )
+            @test fetch(t_exp) isa QsysResult
+            @test QNexus._DEFAULT_CLIENT[] === nothing
+        finally
+            QNexus._DEFAULT_CLIENT[] = old_def
+        end
+
+        # 8. Exact page_size stops when links.next is nothing or ""
+        page_hits[] = 0
+        @test length(list_projects(; page_size = 2, client = rcl)) == 2
+        @test page_hits[] == 1
+        page_hits[] = 0
+        @test length(list_jobs(; page_size = 1, client = rcl)) == 1
+        @test page_hits[] == 1
+
+        # 9. QNexusTablesExt: untagged shots preserved in Tables.rows,
+        # missing col throws (note: DataFrames with 0 columns always report 0 rows)
+        untagged = QsysResult([QsysShot(), QsysShot()])
+        @test length(Tables.rows(untagged)) == 2
+        @test isempty(Tables.columnnames(untagged))
+        @test size(DataFrame(untagged)) == (0, 0)
+        tagged = QsysResult([QsysShot(["a" => 1, "a" => 2]), QsysShot(["b" => 3])])
+        @test Tables.getcolumn(tagged, :a) == Any[2, nothing]
+        @test_throws ArgumentError Tables.getcolumn(tagged, :missing_col)
+
+        # 10. scope forwarded on update_* endpoints
+        href_u = HUGRRef(hugr_id, Annotations(; name = "h"), proj)
+        wref_u = WasmModuleRef(wasm_id, Annotations(; name = "w"), proj)
+        with_scope("org_admin") do
+            update_hugr(href_u; name = "u", client = rcl)
+            update_circuit(cref_long; name = "u", client = rcl)
+            update_wasm_module(wref_u; name = "u", client = rcl)
+            update_gpu_decoder_config(gref_long; name = "u", client = rcl)
+        end
+        @test length(seen_update_queries) == 4
+        @test all(v -> v == "scope=org_admin", values(seen_update_queries))
+
+        # 11. HTTP edge cases & datetime edge cases
+        @test QNexus._retry_delay(
+            RawResponse(429, ["Retry-After" => "0"], UInt8[]), 1, 5.0
+        ) == 0.0
+        @test_throws ArgumentError request_json(
+            rcl, "POST", "/x"; body = Dict("a" => 1), form = Dict("b" => 2)
+        )
+        seen_ct = Ref{Union{String,Nothing}}(nothing)
+        ct_cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = (m, u, h, b) -> begin
+                cts = [v for (k, v) in h if lowercase(k) == "content-type"]
+                seen_ct[] = join(cts, ",")
+                json_resp(200, Dict("ok" => true))
+            end,
+            load_tokens = false
+        )
+        request_json(
+            ct_cl, "POST", "/x"; body = Dict("a" => 1),
+            extra_headers = ["Content-Type" => "application/vnd.api+json"]
+        )
+        @test seen_ct[] == "application/vnd.api+json"
+        @test QNexus._parse_datetime("2026-10-23T12:00:00z") ==
+            DateTime(2026, 10, 23, 12, 0, 0)
+        @test QNexus._parse_datetime("2026-10-23T20:00:00+08") ==
+            DateTime(2026, 10, 23, 12, 0, 0)
+        @test QNexus._parse_datetime("2026-10-23 12:00:00 +00:00") ==
+            DateTime(2026, 10, 23, 12, 0, 0)
+    end
+
+    @testset "QNexusGuppyExt (Stub Guppy)" begin
+        mktempdir() do dir
+            gdir = joinpath(dir, "Guppy")
+            mkpath(joinpath(gdir, "src"))
+            write(joinpath(gdir, "Project.toml"), """
+            name = "Guppy"
+            uuid = "7a3e9c41-5b2d-4f86-9e14-2c8a71d0f6b3"
+            version = "0.1.0"
+            """)
+            write(joinpath(gdir, "src", "Guppy.jl"), """
+            module Guppy
+            struct HUGRPackage
+                bytes::Vector{UInt8}
+            end
+            struct GuppyFunction
+                name::Symbol
+            end
+            to_bytes(pkg::HUGRPackage) = pkg.bytes
+            compile(gf::GuppyFunction, args...) = HUGRPackage(copy(b"HUGRiHJvstub"))
+            end
+            """)
+            push!(LOAD_PATH, dir)
+            try
+                @eval using Guppy
+                Base.invokelatest() do
+                    gf = Guppy.GuppyFunction(:stub_bell)
+                    pkg = Guppy.compile(gf)
+                    @test to_hugr_bytes(pkg) == b"HUGRiHJvstub"
+                    @test to_hugr_bytes(gf) == b"HUGRiHJvstub"
+
+                    proj_id = uuid4()
+                    hugr_id = uuid4()
+                    job_id  = uuid4()
+                    res_id  = uuid4()
+                    proj = ProjectRef(proj_id, Annotations(; name = "p-g"), nothing, false)
+                    cfg = NexusConfig(;
+                        protocol = "https", domain = "mock.nexus.test",
+                        port = 443, store_tokens = false
+                    )
+                    g_tr = (method, url, headers, body) -> begin
+                        uri = URIs.URI(url)
+                        q = URIs.queryparams(uri)
+                        if method == "POST" && uri.path == "/api/hugr/v1beta2"
+                            return json_resp(201, Dict(
+                                "data" => make_hugr_data(
+                                    hugr_id, "stub_bell", proj_id,
+                                    base64encode(b"HUGRiHJvstub")
+                                )
+                            ))
+                        elseif method == "POST" && uri.path == "/api/jobs/v1beta3"
+                            return json_resp(202, Dict(
+                                "data" => make_job_data(job_id, proj_id, "SUBMITTED")
+                            ))
+                        elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id/attributes/status"
+                            return json_resp(200, Dict("status" => "COMPLETED", "message" => "ok"))
+                        elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id"
+                            item = Dict(
+                                "program_id" => string(hugr_id), "result_id" => string(res_id),
+                                "result_type" => "QSYS", "item_id" => 1,
+                                "status" => Dict(
+                                    "status" => "COMPLETED", "message" => "ok",
+                                    "cost" => 4.0, "cost_confidence" => 0.85
+                                )
+                            )
+                            return json_resp(200, Dict(
+                                "data" => make_job_data(job_id, proj_id, "COMPLETED"; items = [item])
+                            ))
+                        elseif method == "GET" && uri.path == "/api/qsys_results/v1beta2/partial/$res_id"
+                            if get(q, "chunk_number", "0") == "0"
+                                return json_resp(200, Dict(
+                                    "data" => Dict(
+                                        "id" => string(res_id), "type" => "partialqsysresult",
+                                        "attributes" => Dict("results" => [[["c", 0]]])
+                                    )
+                                ))
+                            end
+                            return json_resp(404, Dict("error" => "done"))
+                        end
+                        return json_resp(404, Dict("error" => "nope"))
+                    end
+                    gcl = NexusClient(;
+                        config = cfg, access_token = "t", refresh_token = "o",
+                        transport = g_tr, load_tokens = false
+                    )
+                    r1 = execute(
+                        gf; n_shots = 1,
+                        backend_config = HeliosConfig(; system_name = "Helios-1E"),
+                        project = proj, sleep_fn = _ -> nothing, client = gcl
+                    )
+                    @test r1 isa QsysResult && length(r1) == 1
+                    r2 = fetch(execute_async(
+                        gf, 1.0; n_shots = 1,
+                        backend_config = HeliosConfig(; system_name = "Helios-1E"),
+                        project = proj, sleep_fn = _ -> nothing, client = gcl
+                    ))
+                    @test r2 isa QsysResult && length(r2) == 1
+                    cc = estimate_cost(
+                        gf, 1.0; n_shots = 10, project = proj,
+                        poll_interval = 0.0, client = gcl
+                    )
+                    @test cc == [(4.0, 0.85)]
+                end
+            finally
+                filter!(p -> p != dir, LOAD_PATH)
+            end
+        end
     end
 
 end

@@ -38,4 +38,44 @@ function QNexus.execute(
     return QNexus.execute(pkg, n_shots, backend_config; name = name, kwargs...)
 end
 
+"""
+    execute_async(
+        gf::Guppy.GuppyFunction, args...;
+        n_shots, backend_config, name = string(gf.name), kwargs...
+    ) -> Task
+
+Compile a `@guppy` function `gf` with host arguments `args...` on the calling
+task, then submit and await execution asynchronously via
+[`QNexus.execute_async`](@ref).
+"""
+function QNexus.execute_async(
+            gf::Guppy.GuppyFunction, args...;
+            n_shots,
+            backend_config::QNexus.AbstractBackendConfig,
+            name::AbstractString = string(gf.name),
+            kwargs...
+        )::Task
+    pkg = Guppy.compile(gf, args...)
+    return QNexus.execute_async(
+        pkg, n_shots, backend_config; name = name, kwargs...
+    )
+end
+
+"""
+    estimate_cost(
+        gf::Guppy.GuppyFunction, args...; n_shots, kwargs...
+    ) -> Vector{Tuple{Float64,Float64}}
+
+Compile a `@guppy` function `gf` with host arguments `args...` and estimate its
+HQC cost via [`QNexus.estimate_cost`](@ref).
+"""
+function QNexus.estimate_cost(
+            gf::Guppy.GuppyFunction, args...;
+            n_shots,
+            kwargs...
+        )::Vector{Tuple{Float64,Float64}}
+    pkg = Guppy.compile(gf, args...)
+    return QNexus.estimate_cost(pkg, n_shots; kwargs...)
+end
+
 end # module QNexusGuppyExt

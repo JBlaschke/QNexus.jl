@@ -89,6 +89,9 @@ function is_logged_in(; client::NexusClient = default_client())::Bool
         (client.access_token !== nothing && !isempty(client.access_token))
     end
     if !has_tokens
+        if client.in_memory_tokens || !client.config.store_tokens
+            return false
+        end
         tok = _read_token(client.config, "refresh_token")
         acc = _read_token(client.config, "access_token")
         (tok === nothing || acc === nothing) && return false
@@ -270,7 +273,9 @@ function login_with_credentials(
 end
 
 """
-    login_with_token(refresh_token; client = default_client())
+    login_with_token(
+        refresh_token; retry_sleep_fn = sleep, client = default_client()
+    )
 
 Authenticate in memory using a refresh token (`myqos_oat`) and immediately
 exchange it for a fresh access token (`myqos_id`) via `POST /auth/tokens/refresh`.
@@ -278,6 +283,7 @@ No tokens are written to disk — ideal for HPC jobs and multi-account workflows
 """
 function login_with_token(
             refresh_token::AbstractString;
+            retry_sleep_fn      = sleep,
             client::NexusClient = default_client()
         )
     lock(client.lock) do
@@ -290,7 +296,11 @@ function login_with_token(
         "X-qnexus-version" => _CLIENT_VERSION,
         "Cookie"           => "myqos_oat=$(refresh_token)"
     ]
-    resp = client.transport("POST", url, headers, UInt8[])
+    resp = _execute_with_retry(
+        client, "POST", url, headers, UInt8[];
+        allow_retry = true, retry_sleep_fn = retry_sleep_fn
+    )
+    _check_sunset("/auth/tokens/refresh", resp)
     if resp.status == 401
         throw(AuthenticationError("Refresh token is invalid or expired."))
     elseif resp.status < 200 || resp.status >= 300

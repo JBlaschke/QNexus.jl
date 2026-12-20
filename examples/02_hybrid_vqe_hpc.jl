@@ -3,7 +3,7 @@
 #
 # Usage:
 #   export NEXUS_REFRESH_TOKEN="<your myqos_oat token>"
-#   julia --project=. examples/02_hybrid_vqe_hpc.jl
+#   julia --project=examples examples/02_hybrid_vqe_hpc.jl
 
 using Guppy
 using QNexus

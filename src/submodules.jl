@@ -127,8 +127,9 @@ Namespace mirroring Python `qnexus.results`.
 """
 module results
     import ..QNexus
-    const get      = QNexus.fetch_qsys_result
-    const download = QNexus.download_result
+    const get                = QNexus.fetch_qsys_result
+    const download           = QNexus.download_result
+    const compilation_output = QNexus.get_compilation_output
 end
 
 """

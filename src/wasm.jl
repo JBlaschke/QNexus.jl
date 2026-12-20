@@ -14,7 +14,7 @@ function to_wasm_bytes(x::AbstractVector{UInt8})::Vector{UInt8}
 end
 
 function to_wasm_bytes(x::AbstractString)::Vector{UInt8}
-    if isfile(x)
+    if _is_existing_filepath(x)
         return read(x)
     end
     throw(ArgumentError(
@@ -41,7 +41,7 @@ end
     ) -> WasmModuleRef
 
 Upload a WebAssembly module (raw bytes or `.wasm` file path) to Quantinuum
-Nexus via `POST /api/wasm/v1beta2`.
+Nexus via `POST /api/wasm_modules/v1beta`.
 """
 function upload_wasm(
             wasm;
@@ -78,7 +78,9 @@ function upload_wasm(
             )
         )
     )
-    resp = request_json(client, "POST", "/api/wasm/v1beta2"; body = payload)
+    resp = request_json(
+        client, "POST", "/api/wasm_modules/v1beta"; body = payload
+    )
     if resp.status != 201
         throw(ResourceCreateFailed(_body_text(resp), resp.status))
     end
@@ -98,7 +100,7 @@ end
     ) -> Vector{WasmModuleRef}
 
 List WebAssembly modules stored in Nexus matching the given filters
-(`GET /api/wasm/v1beta2`).
+(`GET /api/wasm_modules/v1beta`).
 """
 function list_wasm_modules(;
             project::Union{ProjectRef,Nothing} = nothing,
@@ -116,58 +118,38 @@ function list_wasm_modules(;
         )::Vector{WasmModuleRef}
     sc = _resolve_scope(scope)
     proj = project === nothing ? get_active_project() : project
-    results = WasmModuleRef[]
-    page = page_number === nothing ? 0 : page_number
-    while true
-        params = Pair{String,Any}[
-            "scope"        => sc,
-            "page[number]" => page,
-            "page[size]"   => page_size
-        ]
-        if sort !== nothing
-            push!(params, "sort" => [String(s) for s in sort])
-        end
-        if proj !== nothing
-            push!(params, "filter[project][id]" => string(proj.id))
-        end
-        if name_like !== nothing
-            push!(params, "filter[name_fuzzy]" => String(name_like))
-        end
-        if name_exact !== nothing
-            push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
-        end
-        if properties !== nothing && !isempty(properties)
-            push!(
-                params,
-                "filter[properties]" => [
-                    _format_property_filter(String(k), v)
-                    for (k, v) in properties
-                ]
-            )
-        end
-        resp = request_json(client, "GET", "/api/wasm/v1beta2"; query = params)
-        _handle_fetch_errors(resp)
-        parsed = _json_body(resp)
-        items = get(parsed, "data", Any[])
-        inc = get(parsed, "included", nothing)
-        for item in items
-            push!(
-                results,
-                _parse_wasm_module_ref(item, inc; fallback_project = proj)
-            )
-        end
-        if page_number !== nothing || !all_pages
-            break
-        end
-        links = get(parsed, "links", nothing)
-        has_next = links isa AbstractDict &&
-            get(links, "next", nothing) !== nothing
-        if (!has_next && length(items) < page_size) || isempty(items)
-            break
-        end
-        page += 1
+    params = Pair{String,Any}["scope" => sc]
+    if sort !== nothing
+        push!(params, "sort" => [String(s) for s in sort])
     end
-    return results
+    if proj !== nothing
+        push!(params, "filter[project][id]" => string(proj.id))
+    end
+    if name_like !== nothing
+        push!(params, "filter[name_fuzzy]" => String(name_like))
+    end
+    if name_exact !== nothing
+        push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
+    end
+    if properties !== nothing && !isempty(properties)
+        push!(
+            params,
+            "filter[properties]" => [
+                _format_property_filter(String(k), v)
+                for (k, v) in properties
+            ]
+        )
+    end
+    return _paginate_jsonapi(
+        client, "/api/wasm_modules/v1beta", params,
+        (item, inc) -> _parse_wasm_module_ref(
+            item, inc; fallback_project = proj
+        );
+        page_number = page_number,
+        page_size   = page_size,
+        all_pages   = all_pages,
+        result_type = WasmModuleRef
+    )
 end
 
 """
@@ -189,7 +171,7 @@ function get_wasm_module(;
     sc = _resolve_scope(scope)
     if id !== nothing
         resp = request_json(
-            client, "GET", "/api/wasm/v1beta2/$(_esc_seg(id))";
+            client, "GET", "/api/wasm_modules/v1beta/$(_esc_seg(id))";
             query = Dict("scope" => sc)
         )
         _handle_fetch_errors(resp)
@@ -223,7 +205,7 @@ end
     ) -> Vector{UInt8}
 
 Download and Base64-decode the WebAssembly module bytes referenced by `ref`
-(`GET /api/wasm/v1beta2/{id}`).
+(`GET /api/wasm_modules/v1beta/{id}`).
 """
 function download_wasm_bytes(
             ref::WasmModuleRef;
@@ -232,7 +214,7 @@ function download_wasm_bytes(
         )::Vector{UInt8}
     sc = _resolve_scope(scope)
     resp = request_json(
-        client, "GET", "/api/wasm/v1beta2/$(_esc_seg(ref.id))";
+        client, "GET", "/api/wasm_modules/v1beta/$(_esc_seg(ref.id))";
         query = Dict("scope" => sc)
     )
     _handle_fetch_errors(resp)
@@ -245,19 +227,21 @@ end
     update_wasm_module(
         ref::WasmModuleRef;
         name = nothing, description = nothing, properties = nothing,
-        client = default_client()
+        scope = nothing, client = default_client()
     ) -> WasmModuleRef
 
 Update annotations on an existing [`WasmModuleRef`](@ref) via
-`PATCH /api/wasm/v1beta2/{id}`, preserving existing properties.
+`PATCH /api/wasm_modules/v1beta/{id}`, preserving existing properties.
 """
 function update_wasm_module(
             ref::WasmModuleRef;
             name::Union{AbstractString,Nothing}        = nothing,
             description::Union{AbstractString,Nothing} = nothing,
             properties::Union{AbstractDict,Nothing}    = nothing,
+            scope::Union{AbstractString,Nothing}       = nothing,
             client::NexusClient = default_client()
         )::WasmModuleRef
+    sc = _resolve_scope(scope)
     attrs = Dict{String,Any}(
         "properties" => _merge_ref_properties(
             ref.annotations.properties, properties
@@ -277,8 +261,8 @@ function update_wasm_module(
         )
     )
     resp = request_json(
-        client, "PATCH", "/api/wasm/v1beta2/$(_esc_seg(ref.id))";
-        body = payload
+        client, "PATCH", "/api/wasm_modules/v1beta/$(_esc_seg(ref.id))";
+        query = Dict("scope" => sc), body = payload
     )
     if resp.status != 200
         throw(ResourceUpdateFailed(_body_text(resp), resp.status))

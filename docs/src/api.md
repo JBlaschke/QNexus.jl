@@ -181,6 +181,7 @@ cancel_job
 retry_job
 delete_job
 job_results
+get_compilation_output
 job_cost
 job_cost_confidence
 execute

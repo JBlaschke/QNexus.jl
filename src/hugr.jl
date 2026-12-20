@@ -21,7 +21,7 @@ end
 function to_hugr_bytes(x::AbstractString)::Vector{UInt8}
     if startswith(x, "HUGRiHJv")
         return Vector{UInt8}(codeunits(x))
-    elseif isfile(x)
+    elseif _is_existing_filepath(x)
         return read(x)
     end
     throw(ArgumentError(
@@ -134,55 +134,36 @@ function list_hugrs(;
         )::Vector{HUGRRef}
     sc = _resolve_scope(scope)
     proj = project === nothing ? get_active_project() : project
-    results = HUGRRef[]
-    page = page_number === nothing ? 0 : page_number
-    while true
-        params = Pair{String,Any}[
-            "scope"        => sc,
-            "page[number]" => page,
-            "page[size]"   => page_size
-        ]
-        if sort !== nothing
-            push!(params, "sort" => [String(s) for s in sort])
-        end
-        if proj !== nothing
-            push!(params, "filter[project][id]" => string(proj.id))
-        end
-        if name_like !== nothing
-            push!(params, "filter[name_fuzzy]" => String(name_like))
-        end
-        if name_exact !== nothing
-            push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
-        end
-        if properties !== nothing && !isempty(properties)
-            push!(
-                params,
-                "filter[properties]" => [
-                    _format_property_filter(String(k), v)
-                    for (k, v) in properties
-                ]
-            )
-        end
-        resp = request_json(client, "GET", "/api/hugr/v1beta"; query = params)
-        _handle_fetch_errors(resp)
-        parsed = _json_body(resp)
-        items = get(parsed, "data", Any[])
-        inc = get(parsed, "included", nothing)
-        for item in items
-            push!(results, _parse_hugr_ref(item, inc; fallback_project = proj))
-        end
-        if page_number !== nothing || !all_pages
-            break
-        end
-        links = get(parsed, "links", nothing)
-        has_next = links isa AbstractDict &&
-            get(links, "next", nothing) !== nothing
-        if (!has_next && length(items) < page_size) || isempty(items)
-            break
-        end
-        page += 1
+    params = Pair{String,Any}["scope" => sc]
+    if sort !== nothing
+        push!(params, "sort" => [String(s) for s in sort])
     end
-    return results
+    if proj !== nothing
+        push!(params, "filter[project][id]" => string(proj.id))
+    end
+    if name_like !== nothing
+        push!(params, "filter[name_fuzzy]" => String(name_like))
+    end
+    if name_exact !== nothing
+        push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
+    end
+    if properties !== nothing && !isempty(properties)
+        push!(
+            params,
+            "filter[properties]" => [
+                _format_property_filter(String(k), v)
+                for (k, v) in properties
+            ]
+        )
+    end
+    return _paginate_jsonapi(
+        client, "/api/hugr/v1beta", params,
+        (item, inc) -> _parse_hugr_ref(item, inc; fallback_project = proj);
+        page_number = page_number,
+        page_size   = page_size,
+        all_pages   = all_pages,
+        result_type = HUGRRef
+    )
 end
 
 """
@@ -258,7 +239,7 @@ end
     update_hugr(
         ref::HUGRRef;
         name = nothing, description = nothing, properties = nothing,
-        client = default_client()
+        scope = nothing, client = default_client()
     ) -> HUGRRef
 
 Update annotations on an existing [`HUGRRef`](@ref) via
@@ -270,8 +251,10 @@ function update_hugr(
             name::Union{AbstractString,Nothing}        = nothing,
             description::Union{AbstractString,Nothing} = nothing,
             properties::Union{AbstractDict,Nothing}    = nothing,
+            scope::Union{AbstractString,Nothing}       = nothing,
             client::NexusClient = default_client()
         )::HUGRRef
+    sc = _resolve_scope(scope)
     attrs = Dict{String,Any}(
         "properties" => _merge_ref_properties(
             ref.annotations.properties, properties
@@ -291,7 +274,8 @@ function update_hugr(
         )
     )
     resp = request_json(
-        client, "PATCH", "/api/hugr/v1beta/$(_esc_seg(ref.id))"; body = payload
+        client, "PATCH", "/api/hugr/v1beta/$(_esc_seg(ref.id))";
+        query = Dict("scope" => sc), body = payload
     )
     if resp.status != 200
         throw(ResourceUpdateFailed(_body_text(resp), resp.status))

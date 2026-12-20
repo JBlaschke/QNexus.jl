@@ -60,6 +60,18 @@ const _IDEMPOTENT_METHODS = Set{String}([
 
 _esc_seg(x) = URIs.escapeuri(string(x))
 
+function _is_existing_filepath(s::AbstractString)::Bool
+    (isempty(s) || sizeof(s) > 4096 ||
+     occursin('\0', s) || occursin('\n', s) || occursin('\r', s)) &&
+        return false
+    return try
+        isfile(s)
+    catch err
+        err isa Base.IOError && return false
+        rethrow()
+    end
+end
+
 const _USE_HTTP_V2_TIMEOUTS = pkgversion(HTTP) >= v"2"
 
 """
@@ -359,7 +371,7 @@ function _retry_delay(
         ra = _header_value(resp.headers, "retry-after")
         if ra !== nothing
             parsed = tryparse(Float64, strip(ra))
-            if parsed !== nothing && parsed > 0
+            if parsed !== nothing && parsed >= 0
                 return min(parsed, 60.0)
             end
         end
@@ -398,7 +410,8 @@ end
 
 function _refresh_access_token!(
             client::NexusClient,
-            failed_access_token::Union{String,Nothing} = nothing
+            failed_access_token::Union{String,Nothing} = nothing;
+            retry_sleep_fn = sleep
         )
     lock(client.lock) do
         if failed_access_token !== nothing &&
@@ -423,7 +436,11 @@ function _refresh_access_token!(
             "X-qnexus-version" => _CLIENT_VERSION,
             "Cookie"           => _cookie_header(client; include_access = false)
         ]
-        resp = client.transport("POST", url, headers, UInt8[])
+        resp = _execute_with_retry(
+            client, "POST", url, headers, UInt8[];
+            allow_retry = true, retry_sleep_fn = retry_sleep_fn
+        )
+        _check_sunset("/auth/tokens/refresh", resp)
         if resp.status == 401
             throw(AuthenticationError(
                 "Refresh token is invalid or expired. Please log in again."
@@ -436,17 +453,61 @@ function _refresh_access_token!(
         end
         new_id  = _extract_cookie(resp.headers, "myqos_id")
         new_oat = _extract_cookie(resp.headers, "myqos_oat")
+        if new_id === nothing || isempty(new_id)
+            throw(AuthenticationError(
+                "Authorization cookie (`myqos_id`) missing from token " *
+                "refresh response."
+            ))
+        end
         persist = _should_persist_tokens(client)
         if new_oat !== nothing && !isempty(new_oat)
             client.refresh_token = new_oat
             persist && _write_token(client.config, "refresh_token", new_oat)
         end
-        if new_id !== nothing && !isempty(new_id)
-            client.access_token = new_id
-            persist && _write_token(client.config, "access_token", new_id)
-        end
+        client.access_token = new_id
+        persist && _write_token(client.config, "access_token", new_id)
         return client.access_token
     end
+end
+
+function _paginate_jsonapi(
+            client::NexusClient, path::AbstractString,
+            base_params::Vector{Pair{String,Any}},
+            parse_item::Function;
+            page_number::Union{Int,Nothing} = nothing,
+            page_size::Int                  = 50,
+            all_pages::Bool                 = true,
+            result_type::Type               = Any
+        )
+    results = Vector{result_type}()
+    page = page_number === nothing ? 0 : page_number
+    while true
+        params = copy(base_params)
+        push!(params, "page[number]" => page)
+        push!(params, "page[size]" => page_size)
+        resp = request_json(client, "GET", path; query = params)
+        _handle_fetch_errors(resp)
+        parsed = _json_body(resp)
+        items = get(parsed, "data", Any[])
+        inc = get(parsed, "included", nothing)
+        for item in items
+            push!(results, parse_item(item, inc))
+        end
+        if page_number !== nothing || !all_pages || isempty(items)
+            break
+        end
+        links = get(parsed, "links", nothing)
+        if links isa AbstractDict && haskey(links, "next")
+            nxt = links["next"]
+            if nxt === nothing || isempty(strip(string(nxt)))
+                break
+            end
+        elseif length(items) < page_size
+            break
+        end
+        page += 1
+    end
+    return results
 end
 
 function _handle_fetch_errors(resp::RawResponse)
@@ -484,19 +545,27 @@ function request_json(
             retry::Union{Bool,Nothing} = nothing,
             retry_sleep_fn             = sleep
         )::RawResponse
+    if body !== nothing && form !== nothing
+        throw(ArgumentError("Cannot specify both `body` and `form`."))
+    end
     url = _build_url(client.config, path, query)
     base_headers = Pair{String,String}["X-qnexus-version" => _CLIENT_VERSION]
     append!(base_headers, extra_headers)
 
     payload = UInt8[]
+    has_ct = _header_value(base_headers, "content-type") !== nothing
     if body !== nothing
-        push!(base_headers, "Content-Type" => "application/json")
+        if !has_ct
+            push!(base_headers, "Content-Type" => "application/json")
+        end
         payload = Vector{UInt8}(codeunits(JSON.json(body)))
     elseif form !== nothing
-        push!(
-            base_headers,
-            "Content-Type" => "application/x-www-form-urlencoded"
-        )
+        if !has_ct
+            push!(
+                base_headers,
+                "Content-Type" => "application/x-www-form-urlencoded"
+            )
+        end
         encoded = join(
             [
                 "$(URIs.escapeuri(String(k)))=$(URIs.escapeuri(string(v)))"
@@ -528,7 +597,9 @@ function request_json(
     _check_sunset(path, resp)
 
     if auth && resp.status == 401
-        _refresh_access_token!(client, used_access_token)
+        _refresh_access_token!(
+            client, used_access_token; retry_sleep_fn = retry_sleep_fn
+        )
         retry_headers = copy(base_headers)
         cookie = lock(client.lock) do
             _cookie_header(client; include_access = true)

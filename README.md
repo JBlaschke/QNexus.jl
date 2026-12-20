@@ -12,7 +12,7 @@ Pairs natively with [`Guppy.jl`](https://github.com/JBlaschke/Guppy.jl) via the 
 
 ## Features
 
-- **Python-Free Nexus Client**: Talks directly to Quantinuum Nexus REST endpoints (`/auth/*`, `/api/projects/v1beta2`, `/api/hugr/v1beta2`, `/api/hugr/v1beta`, `/api/circuits/v1beta2`, `/api/wasm/v1beta2`, `/api/gpu_decoder_configs/v1beta`, `/api/jobs/v1beta3`, `/api/qsys_results/v1beta2/partial/{id}`, `/api/v5/available_devices`, `/api/machines/v1beta/{device}/status`).
+- **Python-Free Nexus Client**: Talks directly to Quantinuum Nexus REST endpoints (`/auth/*`, `/api/projects/v1beta2`, `/api/hugr/v1beta2`, `/api/hugr/v1beta`, `/api/circuits/v1beta2`, `/api/compilations/v1beta3`, `/api/wasm_modules/v1beta`, `/api/gpu_decoder_configs/v1beta`, `/api/jobs/v1beta3`, `/api/qsys_results/v1beta2/partial/{id}`, `/api/v5/available_devices`, `/api/machines/v1beta/{device}/status`).
 - **HPC-Friendly Authentication & Resilience**:
   - `login_with_token(refresh_token)` — strictly in-memory cookie refresh, never touches `~/.qnx/auth/` even on subsequent `401` refreshes.
   - `login()` — OAuth device-authorization flow (RFC 8628 `slow_down`/`429` handling, atomic `0600` token writes compatible with `~/.qnx/auth/{id.json,token.json}`).

@@ -12,16 +12,16 @@ function _parse_datetime(raw)
     s = strip(String(raw))
     isempty(s) && return nothing
     offset_min = 0
-    if endswith(s, 'Z')
-        s = s[1:(end - 1)]
+    if endswith(s, 'Z') || endswith(s, 'z')
+        s = rstrip(s[1:(end - 1)])
     else
-        om = match(r"([+-])(\d{2}):?(\d{2})$", s)
+        om = match(r"([+-])(\d{2})(?::?(\d{2}))?$", s)
         if om !== nothing
             sign = om.captures[1] == "+" ? 1 : -1
             hh = parse(Int, om.captures[2])
-            mm = parse(Int, om.captures[3])
+            mm = om.captures[3] === nothing ? 0 : parse(Int, om.captures[3])
             offset_min = sign * (hh * 60 + mm)
-            s = s[1:(om.offset - 1)]
+            s = rstrip(s[1:(om.offset - 1)])
         end
     end
     s = replace(s, ' ' => 'T')

@@ -19,6 +19,9 @@ function _atomic_write_json(path::AbstractString, obj)
     return abs_path
 end
 
+_format_datetime_opt(dt::Union{DateTime,Nothing}) =
+    dt === nothing ? nothing : string(dt) * "Z"
+
 function _serialize_job_ref(job::Union{ExecuteJobRef,CompileJobRef})
     jtype = job isa CompileJobRef ? "compile" : "execute"
     sys = job.system === nothing ? nothing : Dict{String,Any}(
@@ -32,6 +35,8 @@ function _serialize_job_ref(job::Union{ExecuteJobRef,CompileJobRef})
         "name"         => job.annotations.name,
         "description"  => job.annotations.description,
         "properties"   => job.annotations.properties,
+        "created"      => _format_datetime_opt(job.annotations.created),
+        "modified"     => _format_datetime_opt(job.annotations.modified),
         "status"       => string(job.last_status),
         "message"      => job.last_message,
         "error_detail" => job.last_status_detail.error_detail,
@@ -59,7 +64,9 @@ function _deserialize_job_ref(
     ann = Annotations(;
         name        = nm === nothing ? nothing : String(nm),
         description = desc === nothing ? nothing : String(desc),
-        properties  = props isa AbstractDict ? props : Dict{String,Any}()
+        properties  = props isa AbstractDict ? props : Dict{String,Any}(),
+        created     = _parse_datetime(get(d, "created", nothing)),
+        modified    = _parse_datetime(get(d, "modified", nothing))
     )
     st_enum = _parse_status_enum(String(get(d, "status", "SUBMITTED")))
     msg = String(get(d, "message", ""))
@@ -171,10 +178,11 @@ end
         sleep_fn = sleep, scope = nothing, client = default_client()
     )
 
-Refresh a previously submitted [`ExecuteJobRef`](@ref) (or checkpoint path
-saved with [`save_job_ref`](@ref)) from Nexus, optionally wait for completion,
-and download its results. When `download = false`, returns the refreshed
-[`ExecuteJobRef`](@ref).
+Refresh a previously submitted [`ExecuteJobRef`](@ref) or
+[`CompileJobRef`](@ref) (or checkpoint path saved with [`save_job_ref`](@ref))
+from Nexus, optionally wait for completion, and download its results
+([`QsysResult`](@ref)s for execute jobs, [`CircuitRef`](@ref)s for compile
+jobs). When `download = false`, returns the refreshed job reference.
 """
 function resume_job(
             job::ExecuteJobRef;
@@ -229,6 +237,63 @@ function resume_job(
         else
             throw(ResourceFetchFailed(
                 "Job item $(r.job_item_integer_id) is incomplete " *
+                "(status: $(r.last_status))."
+            ))
+        end
+    end
+    return out
+end
+
+function resume_job(
+            job::CompileJobRef;
+            wait::Bool                           = true,
+            download::Bool                       = true,
+            allow_incomplete::Bool               = false,
+            timeout::Union{Real,Nothing}         = nothing,
+            initial_interval::Real               = 1.0,
+            backoff_factor::Real                 = 1.5,
+            max_interval_queued::Real            = 30.0,
+            max_interval_running::Real           = 10.0,
+            sleep_fn                             = sleep,
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )
+    refreshed = get_job(
+        ; id = job.id, project = job.project, scope = scope, client = client
+    )::CompileJobRef
+    if wait
+        wait_for(
+            refreshed;
+            timeout              = timeout,
+            initial_interval     = initial_interval,
+            backoff_factor       = backoff_factor,
+            max_interval_queued  = max_interval_queued,
+            max_interval_running = max_interval_running,
+            sleep_fn             = sleep_fn,
+            scope                = scope,
+            client               = client
+        )
+    end
+    download || return refreshed
+    res_refs = job_results(
+        refreshed;
+        allow_incomplete = allow_incomplete,
+        scope            = scope,
+        client           = client
+    )
+    out = allow_incomplete ?
+        Union{CircuitRef,IncompleteJobItemRef}[] : CircuitRef[]
+    for r in res_refs
+        if r isa CompilationResultRef
+            push!(
+                out,
+                get_compilation_output(r; scope = scope, client = client)
+            )
+        elseif allow_incomplete
+            push!(out, r)
+        else
+            throw(ResourceFetchFailed(
+                "Compile job item $(r.job_item_integer_id) is incomplete " *
                 "(status: $(r.last_status))."
             ))
         end

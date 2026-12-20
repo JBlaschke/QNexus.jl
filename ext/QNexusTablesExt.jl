@@ -46,6 +46,11 @@ function _qsys_column_names(res::QNexus.QsysResult)::Vector{Symbol}
     return cols
 end
 
+function _last_shot_value(shot::QNexus.QsysShot, key::String)
+    idx = findlast(p -> p.first == key, shot.entries)
+    return idx === nothing ? nothing : shot.entries[idx].second
+end
+
 Tables.istable(::Type{QNexus.QsysResult}) = true
 Tables.rowaccess(::Type{QNexus.QsysResult}) = true
 Tables.columnaccess(::Type{QNexus.QsysResult}) = true
@@ -56,23 +61,29 @@ function Tables.columnnames(res::QNexus.QsysResult)
 end
 
 function Tables.getcolumn(res::QNexus.QsysResult, nm::Symbol)
+    cols = _qsys_column_names(res)
+    nm in cols || throw(ArgumentError(
+        "QsysResult has no column $(repr(nm)); columns are $cols."
+    ))
     key = String(nm)
-    return Any[get(QNexus.as_dict(shot), key, nothing) for shot in res.shots]
+    return Any[_last_shot_value(shot, key) for shot in res.shots]
 end
 
 function Tables.getcolumn(res::QNexus.QsysResult, i::Int)
     cols = _qsys_column_names(res)
-    return Tables.getcolumn(res, cols[i])
+    key = String(cols[i])
+    return Any[_last_shot_value(shot, key) for shot in res.shots]
 end
 
 function Tables.rows(res::QNexus.QsysResult)
+    isempty(res.shots) && return NamedTuple[]
     cols = _qsys_column_names(res)
-    isempty(cols) && return NamedTuple[]
+    isempty(cols) && return fill(NamedTuple(), length(res.shots))
     names = Tuple(cols)
+    str_cols = String[String(c) for c in cols]
     out = Vector{NamedTuple}(undef, length(res.shots))
     for (idx, shot) in enumerate(res.shots)
-        d = QNexus.as_dict(shot)
-        vals = Tuple(get(d, String(c), nothing) for c in cols)
+        vals = Tuple(_last_shot_value(shot, k) for k in str_cols)
         out[idx] = NamedTuple{names}(vals)
     end
     return out

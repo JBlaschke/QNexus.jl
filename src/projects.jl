@@ -25,14 +25,15 @@ function _project_query_params(;
             ],
             page_number::Union{Int,Nothing} = nothing,
             page_size::Int = 50,
+            include_pagination::Bool = true,
             scope::AbstractString = "user"
         )
-    params = Pair{String,Any}[
-        "scope"      => scope,
-        "page[size]" => page_size
-    ]
-    if page_number !== nothing
-        push!(params, "page[number]" => page_number)
+    params = Pair{String,Any}["scope" => scope]
+    if include_pagination
+        push!(params, "page[size]" => page_size)
+        if page_number !== nothing
+            push!(params, "page[number]" => page_number)
+        end
     end
     if name_like !== nothing
         push!(params, "filter[name_fuzzy]" => String(name_like))
@@ -85,41 +86,23 @@ function list_projects(;
             client::NexusClient = default_client()
         )::Vector{ProjectRef}
     sc = _resolve_scope(scope)
-    results = ProjectRef[]
-    page = page_number === nothing ? 0 : page_number
-    while true
-        params = _project_query_params(;
-            name_like   = name_like,
-            name_exact  = name_exact,
-            properties  = properties,
-            is_archived = is_archived,
-            sort        = sort,
-            page_number = page,
-            page_size   = page_size,
-            scope       = sc
-        )
-        resp = request_json(client, "GET", "/api/projects/v1beta2"; query = params)
-        _handle_fetch_errors(resp)
-        parsed = _json_body(resp)
-        items = get(parsed, "data", Any[])
-        for item in items
-            push!(results, _parse_project_ref(item))
-        end
-        if page_number !== nothing || !all_pages
-            break
-        end
-        links = get(parsed, "links", nothing)
-        has_next = links isa AbstractDict &&
-            get(links, "next", nothing) !== nothing
-        if !has_next && length(items) < page_size
-            break
-        end
-        if isempty(items)
-            break
-        end
-        page += 1
-    end
-    return results
+    base_params = _project_query_params(;
+        name_like          = name_like,
+        name_exact         = name_exact,
+        properties         = properties,
+        is_archived        = is_archived,
+        sort               = sort,
+        include_pagination = false,
+        scope              = sc
+    )
+    return _paginate_jsonapi(
+        client, "/api/projects/v1beta2", base_params,
+        (item, _) -> _parse_project_ref(item);
+        page_number = page_number,
+        page_size   = page_size,
+        all_pages   = all_pages,
+        result_type = ProjectRef
+    )
 end
 
 """

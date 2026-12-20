@@ -214,64 +214,45 @@ function list_jobs(;
         )
     sc = _resolve_scope(scope)
     proj = project === nothing ? get_active_project() : project
-    results = Union{ExecuteJobRef,CompileJobRef}[]
-    page = page_number === nothing ? 0 : page_number
-    while true
-        params = Pair{String,Any}[
-            "scope"        => sc,
-            "page[number]" => page,
-            "page[size]"   => page_size
-        ]
-        if sort !== nothing
-            push!(params, "sort" => [String(s) for s in sort])
-        end
-        if proj !== nothing
-            push!(params, "filter[project][id]" => string(proj.id))
-        end
-        if name_like !== nothing
-            push!(params, "filter[name_fuzzy]" => String(name_like))
-        end
-        if name_exact !== nothing
-            push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
-        end
-        if properties !== nothing && !isempty(properties)
-            push!(
-                params,
-                "filter[properties]" => [
-                    _format_property_filter(String(k), v)
-                    for (k, v) in properties
-                ]
-            )
-        end
-        if status !== nothing
-            push!(
-                params,
-                "filter[status][status]" => [string(s) for s in status]
-            )
-        end
-        if job_type !== nothing
-            push!(params, "filter[job_type]" => [String(t) for t in job_type])
-        end
-        resp = request_json(client, "GET", "/api/jobs/v1beta3"; query = params)
-        _handle_fetch_errors(resp)
-        parsed = _json_body(resp)
-        items = get(parsed, "data", Any[])
-        inc = get(parsed, "included", nothing)
-        for item in items
-            push!(results, _parse_job_ref(item, inc; fallback_project = proj))
-        end
-        if page_number !== nothing || !all_pages
-            break
-        end
-        links = get(parsed, "links", nothing)
-        has_next = links isa AbstractDict &&
-            get(links, "next", nothing) !== nothing
-        if (!has_next && length(items) < page_size) || isempty(items)
-            break
-        end
-        page += 1
+    params = Pair{String,Any}["scope" => sc]
+    if sort !== nothing
+        push!(params, "sort" => [String(s) for s in sort])
     end
-    return results
+    if proj !== nothing
+        push!(params, "filter[project][id]" => string(proj.id))
+    end
+    if name_like !== nothing
+        push!(params, "filter[name_fuzzy]" => String(name_like))
+    end
+    if name_exact !== nothing
+        push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
+    end
+    if properties !== nothing && !isempty(properties)
+        push!(
+            params,
+            "filter[properties]" => [
+                _format_property_filter(String(k), v)
+                for (k, v) in properties
+            ]
+        )
+    end
+    if status !== nothing
+        push!(
+            params,
+            "filter[status][status]" => [string(s) for s in status]
+        )
+    end
+    if job_type !== nothing
+        push!(params, "filter[job_type]" => [String(t) for t in job_type])
+    end
+    return _paginate_jsonapi(
+        client, "/api/jobs/v1beta3", params,
+        (item, inc) -> _parse_job_ref(item, inc; fallback_project = proj);
+        page_number = page_number,
+        page_size   = page_size,
+        all_pages   = all_pages,
+        result_type = Union{ExecuteJobRef,CompileJobRef}
+    )
 end
 
 """
@@ -485,38 +466,12 @@ function delete_job(
     return nothing
 end
 
-"""
-    job_results(
-        job::ExecuteJobRef;
-        allow_incomplete = false, scope = nothing, client = default_client()
-    ) -> Vector{Union{ExecutionResultRef,IncompleteJobItemRef}}
-    job_results(
-        job::CompileJobRef;
-        allow_incomplete = false, scope = nothing, client = default_client()
-    ) -> Vector{Union{CompilationResultRef,IncompleteJobItemRef}}
-
-Retrieve item result references for an [`ExecuteJobRef`](@ref) or
-[`CompileJobRef`](@ref).
-"""
-function job_results(
-            job::ExecuteJobRef;
-            allow_incomplete::Bool = false,
-            scope::Union{AbstractString,Nothing} = nothing,
-            client::NexusClient = default_client()
+function _parse_execute_job_items(
+            data::AbstractDict, job::ExecuteJobRef;
+            allow_incomplete::Bool = false
         )
-    sc = _resolve_scope(scope)
-    resp = request_json(
-        client, "GET", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
-        query = Dict("scope" => sc)
-    )
-    _handle_fetch_errors(resp)
-    parsed = _json_body(resp)
-    data = parsed["data"]
     attrs = data["attributes"]
-    st_str = String(attrs["status"]["status"])
-    if st_str != "COMPLETED" && !allow_incomplete
-        throw(ResourceFetchFailed("Job status: $st_str"))
-    end
+    st = _parse_job_status(attrs["status"])
 
     prog_types = Dict{String,String}()
     rels = get(data, "relationships", nothing)
@@ -567,7 +522,53 @@ function job_results(
             )
         end
     end
-    return out
+    return (st, out)
+end
+
+function _fetch_execute_job_snapshot(
+            job::ExecuteJobRef;
+            allow_incomplete::Bool               = false,
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient                  = default_client()
+        )
+    sc = _resolve_scope(scope)
+    resp = request_json(
+        client, "GET", "/api/jobs/v1beta3/$(_esc_seg(job.id))";
+        query = Dict("scope" => sc)
+    )
+    _handle_fetch_errors(resp)
+    parsed = _json_body(resp)
+    return _parse_execute_job_items(
+        parsed["data"], job; allow_incomplete = allow_incomplete
+    )
+end
+
+"""
+    job_results(
+        job::ExecuteJobRef;
+        allow_incomplete = false, scope = nothing, client = default_client()
+    ) -> Vector{Union{ExecutionResultRef,IncompleteJobItemRef}}
+    job_results(
+        job::CompileJobRef;
+        allow_incomplete = false, scope = nothing, client = default_client()
+    ) -> Vector{Union{CompilationResultRef,IncompleteJobItemRef}}
+
+Retrieve item result references for an [`ExecuteJobRef`](@ref) or
+[`CompileJobRef`](@ref).
+"""
+function job_results(
+            job::ExecuteJobRef;
+            allow_incomplete::Bool = false,
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )
+    st, items = _fetch_execute_job_snapshot(
+        job; allow_incomplete = allow_incomplete, scope = scope, client = client
+    )
+    if st.status != COMPLETED && !allow_incomplete
+        throw(ResourceFetchFailed("Job status: $(st.status)"))
+    end
+    return items
 end
 
 function job_results(
@@ -604,9 +605,10 @@ function job_results(
         ext_id = get(item, "external_handle", nothing)
         int_id = get(item, "item_id", nothing)
         pid_raw = get(item, "program_id", nothing)
-        rid_raw = get(item, "result_id", nothing)
+        rid_raw = get(item, "compilation_id", get(item, "result_id", nothing))
         cid_raw = get(
-            item, "compiled_circuit_id", get(item, "compilation_id", nothing)
+            item, "compiled_circuit_id",
+            get(item, "output_circuit_id", nothing)
         )
         if String(item["status"]["status"]) in _RESULT_READY_STATUS &&
            rid_raw !== nothing
@@ -639,6 +641,75 @@ function job_results(
         end
     end
     return out
+end
+
+"""
+    get_compilation_output(
+        ref::CompilationResultRef;
+        scope = nothing, client = default_client()
+    ) -> CircuitRef
+
+Resolve the compiled output [`CircuitRef`](@ref) for a
+[`CompilationResultRef`](@ref). Uses `ref.compiled_circuit_id` when already
+present, or queries `GET /api/compilations/v1beta3/{id}` to resolve the
+`compiled_circuit` / `output_circuit` relationship.
+"""
+function get_compilation_output(
+            ref::CompilationResultRef;
+            scope::Union{AbstractString,Nothing} = nothing,
+            client::NexusClient = default_client()
+        )::CircuitRef
+    if ref.compiled_circuit_id !== nothing
+        return get_circuit(
+            ; id = ref.compiled_circuit_id, project = ref.project,
+            scope = scope, client = client
+        )
+    end
+    sc = _resolve_scope(scope)
+    resp = request_json(
+        client, "GET", "/api/compilations/v1beta3/$(_esc_seg(ref.id))";
+        query = Dict("scope" => sc)
+    )
+    _handle_fetch_errors(resp)
+    parsed = _json_body(resp)
+    data = parsed["data"]
+    included = get(parsed, "included", nothing)
+    rels = get(data, "relationships", nothing)
+    if rels isa AbstractDict
+        for rel_key in ("compiled_circuit", "output_circuit")
+            haskey(rels, rel_key) || continue
+            cdata = get(rels[rel_key], "data", nothing)
+            if cdata isa AbstractDict && haskey(cdata, "id")
+                cid = String(cdata["id"])
+                inc = _find_included(included, "circuit", cid)
+                if inc !== nothing
+                    return _parse_circuit_ref(
+                        inc, included; fallback_project = ref.project
+                    )
+                end
+                return get_circuit(
+                    ; id = cid, project = ref.project,
+                    scope = sc, client = client
+                )
+            end
+        end
+    end
+    attrs = get(data, "attributes", nothing)
+    if attrs isa AbstractDict
+        for attr_key in ("compiled_circuit_id", "output_circuit_id")
+            cid_raw = get(attrs, attr_key, nothing)
+            if cid_raw !== nothing
+                return get_circuit(
+                    ; id = String(cid_raw), project = ref.project,
+                    scope = sc, client = client
+                )
+            end
+        end
+    end
+    throw(ResourceFetchFailed(
+        "Compilation $(ref.id) did not contain a compiled/output circuit " *
+        "reference."
+    ))
 end
 
 """
@@ -756,13 +827,12 @@ function start_compile_job(
         "optimisation_level must be 0, 1, 2, or 3; got $optimisation_level."
     ))
     proj = _resolve_project(project)
-    eff_backend = _apply_batch_context(backend_config)
     prog_list = programs isa AbstractVector ? collect(programs) : [programs]
     n = length(prog_list)
     n > 0 || throw(ArgumentError("`programs` must be non-empty."))
 
     eff_ug = user_group === nothing ?
-        _default_user_group(eff_backend) : String(user_group)
+        _default_user_group(backend_config) : String(user_group)
 
     items = Dict{String,Any}[]
     for p in prog_list
@@ -777,7 +847,7 @@ function start_compile_job(
         "job_type"    => "compile",
         "definition"  => Dict{String,Any}(
             "job_definition_type"        => "compile_job_definition",
-            "backend_config"             => to_dict(eff_backend),
+            "backend_config"             => to_dict(backend_config),
             "optimisation_level"         => optimisation_level,
             "skip_intermediate_circuits" => skip_intermediate_circuits,
             "user_group"                 => eff_ug,
@@ -885,12 +955,9 @@ function compile_circuit(
     compiled = CircuitRef[]
     for r in res_refs
         if r isa CompilationResultRef
-            cid = something(r.compiled_circuit_id, r.id)
             push!(
                 compiled,
-                get_circuit(
-                    ; id = cid, project = proj, scope = scope, client = client
-                )
+                get_compilation_output(r; scope = scope, client = client)
             )
         else
             throw(ResourceFetchFailed(
@@ -1039,7 +1106,8 @@ function execute_async(
             programs, n_shots, backend_config::AbstractBackendConfig;
             kwargs...
         )::Task
-    snap_client = default_client()
+    kw_client   = get(kwargs, :client, nothing)
+    snap_client = kw_client !== nothing ? kw_client : default_client()
     snap_ctx    = _copy_context(_current_context())
     return @async begin
         with_client(snap_client) do
@@ -1059,10 +1127,11 @@ end
         sleep_fn = sleep, scope = nothing, client = default_client()
     ) -> Channel{Tuple{Int,QsysResult}}
 
-Poll a multi-item [`ExecuteJobRef`](@ref) and yield `(item_index, QsysResult)`
-pairs over a `Channel` as each item becomes ready. Closes cleanly when the job
-reaches `COMPLETED`, or fails the channel with [`JobError`](@ref) /
-[`JobTimeoutError`](@ref) on terminal failure or timeout.
+Poll a multi-item [`ExecuteJobRef`](@ref) (one `GET /api/jobs/v1beta3/{id}` per
+poll) and yield `(item_index, QsysResult)` pairs over a `Channel` once each
+item reaches `COMPLETED`. Closes cleanly when the job reaches `COMPLETED`, or
+fails the channel with [`JobError`](@ref) / [`JobTimeoutError`](@ref) if an
+item or job fails or times out.
 """
 function stream_results(
             job::ExecuteJobRef;
@@ -1083,12 +1152,23 @@ function stream_results(
         interval = Float64(initial_interval)
         emitted = Set{Int}()
         while true
-            st = job_status(job; scope = scope, client = client)
-            refs = job_results(
+            st, refs = _fetch_execute_job_snapshot(
                 job; allow_incomplete = true, scope = scope, client = client
             )
             for (idx, r) in enumerate(refs)
-                if r isa ExecutionResultRef && !(idx in emitted)
+                ist = r.last_status_detail
+                if ist.status in _TERMINAL_ERROR_STATUS
+                    detail = ist.error_detail === nothing ?
+                        ist.message : ist.error_detail
+                    throw(JobError(
+                        "Job $(job.id) item $idx finished with status " *
+                        "$(ist.status): $detail",
+                        ist
+                    ))
+                end
+                if r isa ExecutionResultRef &&
+                   ist.status == COMPLETED &&
+                   !(idx in emitted)
                     res = download_result(
                         r; version = version, scope = scope, client = client
                     )

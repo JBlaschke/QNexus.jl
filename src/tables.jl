@@ -40,6 +40,14 @@ _columns_for(::Type{CompilationResultRef}) = [
 _columns_for(::Type{IncompleteJobItemRef}) = [
     :program_id, :program_type, :status, :message, :job_item_id, :project
 ]
+_columns_for(::Type{Union{ExecutionResultRef,IncompleteJobItemRef}}) = [
+    :id, :result_type, :status, :cost, :job_item_id, :project,
+    :program_id, :program_type, :message
+]
+_columns_for(::Type{Union{CompilationResultRef,IncompleteJobItemRef}}) = [
+    :id, :program_id, :compiled_circuit_id, :status, :project,
+    :program_type, :message, :job_item_id
+]
 _columns_for(::Type{JobStatus}) = [
     :status, :message, :cost, :queue_position, :error_detail
 ]
@@ -225,7 +233,7 @@ function Base.getproperty(t::NexusTable, name::Symbol)
     name in cols || throw(ArgumentError(
         "NexusTable has no column $(repr(name)); columns are $cols."
     ))
-    return [getproperty(row, name) for row in getfield(t, :rows)]
+    return [get(row, name, nothing) for row in getfield(t, :rows)]
 end
 
 _fmt_cell(v) = v === nothing ? "" : string(v)
@@ -265,7 +273,7 @@ function Base.show(io::IO, ::MIME"text/plain", t::NexusTable)
     widths = [textwidth(h) for h in headers]
     formatted = Vector{Vector{String}}(undef, length(rows))
     for (i, r) in enumerate(rows)
-        cells = [_fmt_plain_cell(getproperty(r, c)) for c in cols]
+        cells = [_fmt_plain_cell(get(r, c, nothing)) for c in cols]
         formatted[i] = cells
         for j in eachindex(cols)
             widths[j] = max(widths[j], textwidth(cells[j]))
@@ -313,7 +321,7 @@ function Base.show(io::IO, ::MIME"text/html", t::NexusTable)
         for r in rows
             print(io, "<tr>")
             for c in cols
-                val = _html_escape(_fmt_cell(getproperty(r, c)))
+                val = _html_escape(_fmt_cell(get(r, c, nothing)))
                 print(io, "<td>", val, "</td>")
             end
             print(io, "</tr>")
@@ -332,8 +340,29 @@ empty typed vectors such as `Device[]`.
 """
 function df(xs::AbstractVector{T})::NexusTable where {T<:NexusRecord}
     rows = to_table(xs)
-    cols = isempty(rows) ? copy(_columns_for(T)) : collect(keys(rows[1]))
-    return NexusTable(cols, rows)
+    if isempty(rows)
+        return NexusTable(copy(_columns_for(T)), rows)
+    end
+    cols = Symbol[]
+    seen = Set{Symbol}()
+    for r in rows
+        for k in keys(r)
+            if !(k in seen)
+                push!(seen, k)
+                push!(cols, k)
+            end
+        end
+    end
+    col_tup = Tuple(cols)
+    normalized = if all(r -> keys(r) == col_tup, rows)
+        rows
+    else
+        NamedTuple[
+            NamedTuple{col_tup}(Tuple(get(r, c, nothing) for c in cols))
+            for r in rows
+        ]
+    end
+    return NexusTable(cols, normalized)
 end
 
 function df(x::NexusRecord)::NexusTable

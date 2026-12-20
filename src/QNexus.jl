@@ -102,6 +102,7 @@ export update_gpu_decoder_config
 export start_execute_job, start_compile_job, compile_circuit
 export list_jobs, get_job, job_status, wait_for
 export cancel_job, retry_job, delete_job, job_results
+export get_compilation_output
 export job_cost, job_cost_confidence
 export execute, execute_async, stream_results
 export save_job_ref, load_job_ref, save_job_manifest, load_job_manifest

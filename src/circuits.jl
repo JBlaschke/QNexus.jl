@@ -4,7 +4,13 @@ function _to_circuit_dict(circuit)::Dict{String,Any}
     if circuit isa AbstractDict
         return _to_string_dict(circuit)
     elseif circuit isa AbstractString
-        raw = isfile(circuit) ? read(circuit, String) : String(circuit)
+        raw = if startswith(lstrip(circuit), '{')
+            String(circuit)
+        elseif _is_existing_filepath(circuit)
+            read(circuit, String)
+        else
+            String(circuit)
+        end
         parsed = JSON.parse(raw)
         parsed isa AbstractDict || throw(ArgumentError(
             "Circuit JSON must decode to an object/dict; got $(typeof(parsed))."
@@ -98,57 +104,36 @@ function list_circuits(;
         )::Vector{CircuitRef}
     sc = _resolve_scope(scope)
     proj = project === nothing ? get_active_project() : project
-    results = CircuitRef[]
-    page = page_number === nothing ? 0 : page_number
-    while true
-        params = Pair{String,Any}[
-            "scope"        => sc,
-            "page[number]" => page,
-            "page[size]"   => page_size
-        ]
-        if sort !== nothing
-            push!(params, "sort" => [String(s) for s in sort])
-        end
-        if proj !== nothing
-            push!(params, "filter[project][id]" => string(proj.id))
-        end
-        if name_like !== nothing
-            push!(params, "filter[name_fuzzy]" => String(name_like))
-        end
-        if name_exact !== nothing
-            push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
-        end
-        if properties !== nothing && !isempty(properties)
-            push!(
-                params,
-                "filter[properties]" => [
-                    _format_property_filter(String(k), v)
-                    for (k, v) in properties
-                ]
-            )
-        end
-        resp = request_json(
-            client, "GET", "/api/circuits/v1beta2"; query = params
-        )
-        _handle_fetch_errors(resp)
-        parsed = _json_body(resp)
-        items = get(parsed, "data", Any[])
-        inc = get(parsed, "included", nothing)
-        for item in items
-            push!(results, _parse_circuit_ref(item, inc; fallback_project = proj))
-        end
-        if page_number !== nothing || !all_pages
-            break
-        end
-        links = get(parsed, "links", nothing)
-        has_next = links isa AbstractDict &&
-            get(links, "next", nothing) !== nothing
-        if (!has_next && length(items) < page_size) || isempty(items)
-            break
-        end
-        page += 1
+    params = Pair{String,Any}["scope" => sc]
+    if sort !== nothing
+        push!(params, "sort" => [String(s) for s in sort])
     end
-    return results
+    if proj !== nothing
+        push!(params, "filter[project][id]" => string(proj.id))
+    end
+    if name_like !== nothing
+        push!(params, "filter[name_fuzzy]" => String(name_like))
+    end
+    if name_exact !== nothing
+        push!(params, "filter[name_exact]" => [String(n) for n in name_exact])
+    end
+    if properties !== nothing && !isempty(properties)
+        push!(
+            params,
+            "filter[properties]" => [
+                _format_property_filter(String(k), v)
+                for (k, v) in properties
+            ]
+        )
+    end
+    return _paginate_jsonapi(
+        client, "/api/circuits/v1beta2", params,
+        (item, inc) -> _parse_circuit_ref(item, inc; fallback_project = proj);
+        page_number = page_number,
+        page_size   = page_size,
+        all_pages   = all_pages,
+        result_type = CircuitRef
+    )
 end
 
 """
@@ -226,7 +211,7 @@ end
     update_circuit(
         ref::CircuitRef;
         name = nothing, description = nothing, properties = nothing,
-        client = default_client()
+        scope = nothing, client = default_client()
     ) -> CircuitRef
 
 Update annotations on an existing [`CircuitRef`](@ref) via
@@ -237,8 +222,10 @@ function update_circuit(
             name::Union{AbstractString,Nothing}        = nothing,
             description::Union{AbstractString,Nothing} = nothing,
             properties::Union{AbstractDict,Nothing}    = nothing,
+            scope::Union{AbstractString,Nothing}       = nothing,
             client::NexusClient = default_client()
         )::CircuitRef
+    sc = _resolve_scope(scope)
     attrs = Dict{String,Any}(
         "properties" => _merge_ref_properties(
             ref.annotations.properties, properties
@@ -259,7 +246,7 @@ function update_circuit(
     )
     resp = request_json(
         client, "PATCH", "/api/circuits/v1beta2/$(_esc_seg(ref.id))";
-        body = payload
+        query = Dict("scope" => sc), body = payload
     )
     if resp.status != 200
         throw(ResourceUpdateFailed(_body_text(resp), resp.status))
