@@ -134,7 +134,9 @@ end
     )
 
 Open a client WebSocket connection via `HTTP.WebSockets.open`, passing
-`handler(ws)` and returning its result.
+`handler(ws)` and returning its result. On HTTP.jl v2+, closing is dispatched
+asynchronously after `handler(ws)` returns so peers that do not immediately
+echo a close frame do not stall the caller.
 """
 function default_ws_transport(
             handler::Function, url::AbstractString,
@@ -142,13 +144,40 @@ function default_ws_transport(
             verify_ssl::Bool      = true,
             connect_timeout::Real = 30.0
         )
-    return HTTP.WebSockets.open(
-        handler, url;
+    ct = Int(ceil(connect_timeout))
+    if !_USE_HTTP_V2_TIMEOUTS
+        return HTTP.WebSockets.open(
+            handler, url;
+            headers                  = headers,
+            suppress_close_error     = true,
+            require_ssl_verification = verify_ssl,
+            connect_timeout          = ct
+        )
+    end
+    ws = HTTP.WebSockets.open(
+        url;
         headers                  = headers,
         suppress_close_error     = true,
         require_ssl_verification = verify_ssl,
-        connect_timeout          = Int(ceil(connect_timeout))
+        connect_timeout          = ct
     )
+    try
+        return handler(ws)
+    catch err
+        if err isa HTTP.WebSockets.WebSocketError &&
+           isdefined(HTTP.WebSockets, :isok) &&
+           HTTP.WebSockets.isok(err)
+            return nothing
+        end
+        rethrow()
+    finally
+        if !HTTP.WebSockets.isclosed(ws)
+            @async try
+                close(ws, HTTP.WebSockets.CloseFrameBody(1000, ""))
+            catch
+            end
+        end
+    end
 end
 
 # ---------------------------------------------------------------------------
@@ -736,4 +765,60 @@ function open_ws(
         end
         rethrow()
     end
+end
+
+function _map_concurrent(
+            f::Function, items::AbstractVector;
+            max_concurrency::Int = 8
+        )::Vector{Any}
+    max_concurrency >= 1 || throw(ArgumentError(
+        "max_concurrency must be >= 1, got $max_concurrency."
+    ))
+    n = length(items)
+    if n <= 1 || max_concurrency == 1
+        return Any[f(item) for item in items]
+    end
+    eff = min(max_concurrency, n)
+    snap_ctx = _copy_context(_current_context())
+    snap_client = get(task_local_storage(), _CLIENT_KEY, nothing)
+    results = Vector{Any}(undef, n)
+    sem = Base.Semaphore(eff)
+    first_err = Ref{Any}(nothing)
+    err_lock = ReentrantLock()
+    @sync begin
+        for i in 1:n
+            Base.acquire(sem)
+            has_err = lock(err_lock) do
+                first_err[] !== nothing
+            end
+            if has_err
+                Base.release(sem)
+                break
+            end
+            @async begin
+                try
+                    val = _run_with_context(_copy_context(snap_ctx)) do
+                        if snap_client === nothing
+                            return f(items[i])
+                        else
+                            return with_client(() -> f(items[i]), snap_client)
+                        end
+                    end
+                    results[i] = val
+                catch err
+                    lock(err_lock) do
+                        if first_err[] === nothing
+                            first_err[] = err
+                        end
+                    end
+                finally
+                    Base.release(sem)
+                end
+            end
+        end
+    end
+    if first_err[] !== nothing
+        throw(first_err[])
+    end
+    return results
 end

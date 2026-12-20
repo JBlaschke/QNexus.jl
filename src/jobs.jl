@@ -323,11 +323,26 @@ function job_status(
     return _parse_job_status(_json_body(resp))
 end
 
-function _ws_close_safe(ws)
+function _ws_close_safe(ws; immediate::Bool = false)
     ws === nothing && return nothing
     try
         if ws isa HTTP.WebSockets.WebSocket
-            HTTP.WebSockets.isclosed(ws) || close(ws)
+            if !HTTP.WebSockets.isclosed(ws)
+                if _USE_HTTP_V2_TIMEOUTS
+                    if immediate
+                        close(ws, HTTP.WebSockets.CloseFrameBody(1006, ""))
+                    else
+                        @async try
+                            close(
+                                ws, HTTP.WebSockets.CloseFrameBody(1000, "")
+                            )
+                        catch
+                        end
+                    end
+                else
+                    close(ws)
+                end
+            end
         else
             close(ws)
         end
@@ -407,14 +422,14 @@ function _ws_listen_statuses(
         ping_timer = nothing
         try
             if stop_flag !== nothing && stop_flag[]
-                _ws_close_safe(ws)
+                _ws_close_safe(ws; immediate = true)
                 return nothing
             end
             if deadline !== nothing
                 remaining = max(0.0, deadline - time())
                 deadline_timer = Timer(remaining) do _
                     timed_out[] = true
-                    _ws_close_safe(ws)
+                    _ws_close_safe(ws; immediate = true)
                 end
             end
             if ping_interval !== nothing && ws isa HTTP.WebSockets.WebSocket
@@ -424,7 +439,7 @@ function _ws_listen_statuses(
             end
             for raw in ws
                 if stop_flag !== nothing && stop_flag[]
-                    _ws_close_safe(ws)
+                    _ws_close_safe(ws; immediate = true)
                     break
                 end
                 st = _decode_ws_frame(raw)
@@ -432,7 +447,10 @@ function _ws_listen_statuses(
                 keep_going = on_frame(st)::Bool
                 if !keep_going
                     done[] = true
-                    _ws_close_safe(ws)
+                    if !(ws isa HTTP.WebSockets.WebSocket &&
+                         _USE_HTTP_V2_TIMEOUTS)
+                        _ws_close_safe(ws)
+                    end
                     break
                 end
             end
@@ -1183,12 +1201,14 @@ end
         strategy = nothing, on_status = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
-        sleep_fn = sleep, scope = nothing, client = default_client()
+        sleep_fn = sleep, max_concurrency = 8, scope = nothing,
+        client = default_client()
     )
 
 Upload any local TKET circuit(s) (dict, JSON string, or file path), submit a
 compile job, wait for completion, and return the compiled [`CircuitRef`](@ref)
-(or `Vector{CircuitRef}` for a batch input).
+(or `Vector{CircuitRef}` for a batch input). Batch uploads and result fetches
+run concurrently up to `max_concurrency`.
 """
 function compile_circuit(
             programs, backend_config::AbstractBackendConfig;
@@ -1208,13 +1228,16 @@ function compile_circuit(
             max_interval_queued::Real               = 30.0,
             max_interval_running::Real              = 10.0,
             sleep_fn                                = sleep,
+            max_concurrency::Int                    = 8,
             scope::Union{AbstractString,Nothing}    = nothing,
             client::NexusClient = default_client()
         )
     proj = _resolve_project(project)
     is_batch = programs isa AbstractVector
     raw_list = is_batch ? collect(programs) : [programs]
-    refs = CircuitRef[
+    raw_refs = _map_concurrent(
+        eachindex(raw_list); max_concurrency = max_concurrency
+    ) do i
         _ensure_uploaded_circuit_ref(
             raw_list[i],
             is_batch ? "$(name)_$i" : String(name),
@@ -1223,8 +1246,8 @@ function compile_circuit(
             properties  = properties,
             client      = client
         )
-        for i in eachindex(raw_list)
-    ]
+    end
+    refs = CircuitRef[r for r in raw_refs]
     job = start_compile_job(
         refs, backend_config;
         name                       = name,
@@ -1251,20 +1274,20 @@ function compile_circuit(
         client               = client
     )
     res_refs = job_results(job; allow_incomplete = false, scope = scope, client = client)
-    compiled = CircuitRef[]
     for r in res_refs
-        if r isa CompilationResultRef
-            push!(
-                compiled,
-                get_compilation_output(r; scope = scope, client = client)
-            )
-        else
+        if !(r isa CompilationResultRef)
             throw(ResourceFetchFailed(
                 "Compile job item $(r.job_item_integer_id) is incomplete " *
                 "(status: $(r.last_status))."
             ))
         end
     end
+    raw_compiled = _map_concurrent(
+        res_refs; max_concurrency = max_concurrency
+    ) do r
+        get_compilation_output(r; scope = scope, client = client)
+    end
+    compiled = CircuitRef[c for c in raw_compiled]
     return is_batch ? compiled : compiled[1]
 end
 
@@ -1281,14 +1304,16 @@ end
         strategy = nothing, on_status = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
-        sleep_fn = sleep, scope = nothing, client = default_client()
+        sleep_fn = sleep, max_concurrency = 8, scope = nothing,
+        client = default_client()
     )
 
 Upload any local HUGR program(s) (bytes, `.hugr` path, or `Guppy.HUGRPackage`),
 submit an execution job, wait for completion, and download the resulting
 [`QsysResult`](@ref) (or `Vector{QsysResult}` when `programs` is a vector).
 When `allow_incomplete = true`, incomplete items are returned as
-[`IncompleteJobItemRef`](@ref) instead of raising an error.
+[`IncompleteJobItemRef`](@ref) instead of raising an error. Batch uploads and
+result downloads run concurrently up to `max_concurrency`.
 
 When `Guppy.jl` is loaded, `QNexusGuppyExt` also adds
 `execute(gf::GuppyFunction, args...; n_shots, backend_config, ...)`.
@@ -1320,6 +1345,7 @@ function execute(
             max_interval_queued::Real               = 30.0,
             max_interval_running::Real              = 10.0,
             sleep_fn                                = sleep,
+            max_concurrency::Int                    = 8,
             scope::Union{AbstractString,Nothing}    = nothing,
             client::NexusClient = default_client()
         )
@@ -1327,7 +1353,9 @@ function execute(
     is_batch = programs isa AbstractVector &&
         !(programs isa AbstractVector{UInt8})
     raw_list = is_batch ? collect(programs) : [programs]
-    refs = Any[
+    refs = _map_concurrent(
+        eachindex(raw_list); max_concurrency = max_concurrency
+    ) do i
         _ensure_uploaded_ref(
             raw_list[i],
             is_batch ? "$(name)_$i" : String(name),
@@ -1336,8 +1364,7 @@ function execute(
             properties  = properties,
             client      = client
         )
-        for i in eachindex(raw_list)
-    ]
+    end
 
     job = start_execute_job(
         refs, n_shots, backend_config;
@@ -1377,25 +1404,29 @@ function execute(
         scope            = scope,
         client           = client
     )
-    downloaded = allow_incomplete ?
-        Union{QsysResult,IncompleteJobItemRef}[] : QsysResult[]
-    for r in res_refs
-        if r isa ExecutionResultRef
-            push!(
-                downloaded,
-                download_result(
-                    r; version = version, scope = scope, client = client
-                )
-            )
-        elseif allow_incomplete
-            push!(downloaded, r)
-        else
-            throw(ResourceFetchFailed(
-                "Job item $(r.job_item_integer_id) is incomplete " *
-                "(status: $(r.last_status))."
-            ))
+    if !allow_incomplete
+        for r in res_refs
+            if !(r isa ExecutionResultRef)
+                throw(ResourceFetchFailed(
+                    "Job item $(r.job_item_integer_id) is incomplete " *
+                    "(status: $(r.last_status))."
+                ))
+            end
         end
     end
+    raw_downloaded = _map_concurrent(
+        res_refs; max_concurrency = max_concurrency
+    ) do r
+        if r isa ExecutionResultRef
+            return download_result(
+                r; version = version, scope = scope, client = client
+            )
+        end
+        return r
+    end
+    downloaded = allow_incomplete ?
+        Union{QsysResult,IncompleteJobItemRef}[x for x in raw_downloaded] :
+        QsysResult[x for x in raw_downloaded]
     return is_batch ? downloaded : downloaded[1]
 end
 
@@ -1422,20 +1453,63 @@ function execute_async(
     end
 end
 
+function _emit_ready_stream_items!(
+            ch::Channel{Tuple{Int,QsysResult}}, job::ExecuteJobRef,
+            refs, emitted::Set{Int};
+            version::Int,
+            scope::Union{AbstractString,Nothing},
+            client::NexusClient,
+            max_concurrency::Int
+        )
+    ready = Tuple{Int,ExecutionResultRef}[]
+    for (idx, r) in enumerate(refs)
+        ist = r.last_status_detail
+        if ist.status in _TERMINAL_ERROR_STATUS
+            detail = ist.error_detail === nothing ?
+                ist.message : ist.error_detail
+            throw(JobError(
+                "Job $(job.id) item $idx finished with status " *
+                "$(ist.status): $detail",
+                ist
+            ))
+        end
+        if r isa ExecutionResultRef &&
+           ist.status == COMPLETED &&
+           !(idx in emitted)
+            push!(ready, (idx, r))
+        end
+    end
+    isempty(ready) && return nothing
+    raw_results = _map_concurrent(
+        ready; max_concurrency = max_concurrency
+    ) do pair
+        download_result(
+            pair[2]; version = version, scope = scope, client = client
+        )
+    end
+    for (k, (idx, _)) in enumerate(ready)
+        put!(ch, (idx, raw_results[k]::QsysResult))
+        push!(emitted, idx)
+    end
+    return nothing
+end
+
 """
     stream_results(
         job::ExecuteJobRef;
         version = RESULT_DEFAULT, timeout = nothing, strategy = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
-        sleep_fn = sleep, scope = nothing, client = default_client()
+        sleep_fn = sleep, max_concurrency = 8, scope = nothing,
+        client = default_client()
     ) -> Channel{Tuple{Int,QsysResult}}
 
 Stream `(item_index, QsysResult)` pairs over a `Channel` as each item in a
 multi-item [`ExecuteJobRef`](@ref) reaches `COMPLETED`. Defaults to
 [`HybridStrategy`](@ref), using WebSocket push frames to wake snapshot fetches
-immediately when available and falling back to polling otherwise. Closes
-cleanly when the job reaches `COMPLETED`, or fails the channel with
+immediately when available and falling back to polling otherwise. Newly
+completed items in each snapshot download concurrently up to `max_concurrency`.
+Closes cleanly when the job reaches `COMPLETED`, or fails the channel with
 [`JobError`](@ref) / [`JobTimeoutError`](@ref) if an item or job fails or
 times out.
 """
@@ -1449,9 +1523,13 @@ function stream_results(
             max_interval_queued::Real                     = 30.0,
             max_interval_running::Real                    = 10.0,
             sleep_fn                                      = sleep,
+            max_concurrency::Int                          = 8,
             scope::Union{AbstractString,Nothing}          = nothing,
             client::NexusClient = default_client()
         )::Channel{Tuple{Int,QsysResult}}
+    max_concurrency >= 1 || throw(ArgumentError(
+        "max_concurrency must be >= 1, got $max_concurrency."
+    ))
     eff_timeout = timeout === nothing ?
         client.config.default_job_timeout : Float64(timeout)
     eff_strategy = strategy === nothing ? HybridStrategy(;
@@ -1548,27 +1626,13 @@ function stream_results(
                     job; allow_incomplete = true,
                     scope = scope, client = client
                 )
-                for (idx, r) in enumerate(refs)
-                    ist = r.last_status_detail
-                    if ist.status in _TERMINAL_ERROR_STATUS
-                        detail = ist.error_detail === nothing ?
-                            ist.message : ist.error_detail
-                        throw(JobError(
-                            "Job $(job.id) item $idx finished with status " *
-                            "$(ist.status): $detail",
-                            ist
-                        ))
-                    end
-                    if r isa ExecutionResultRef &&
-                       ist.status == COMPLETED &&
-                       !(idx in emitted)
-                        res = download_result(
-                            r; version = version, scope = scope, client = client
-                        )
-                        put!(ch, (idx, res))
-                        push!(emitted, idx)
-                    end
-                end
+                _emit_ready_stream_items!(
+                    ch, job, refs, emitted;
+                    version         = version,
+                    scope           = scope,
+                    client          = client,
+                    max_concurrency = max_concurrency
+                )
 
                 if !(st.status in WAITING_STATUS)
                     if st.status in _TERMINAL_ERROR_STATUS
@@ -1626,28 +1690,13 @@ function stream_results(
                                 job; allow_incomplete = true,
                                 scope = scope, client = client
                             )
-                            for (idx, r) in enumerate(refs2)
-                                ist = r.last_status_detail
-                                if ist.status in _TERMINAL_ERROR_STATUS
-                                    detail = ist.error_detail === nothing ?
-                                        ist.message : ist.error_detail
-                                    throw(JobError(
-                                        "Job $(job.id) item $idx finished " *
-                                        "with status $(ist.status): $detail",
-                                        ist
-                                    ))
-                                end
-                                if r isa ExecutionResultRef &&
-                                   ist.status == COMPLETED &&
-                                   !(idx in emitted)
-                                    res = download_result(
-                                        r; version = version,
-                                        scope = scope, client = client
-                                    )
-                                    put!(ch, (idx, res))
-                                    push!(emitted, idx)
-                                end
-                            end
+                            _emit_ready_stream_items!(
+                                ch, job, refs2, emitted;
+                                version         = version,
+                                scope           = scope,
+                                client          = client,
+                                max_concurrency = max_concurrency
+                            )
                             if !(st2.status in WAITING_STATUS)
                                 if st2.status in _TERMINAL_ERROR_STATUS
                                     detail = st2.error_detail === nothing ?
@@ -1674,7 +1723,7 @@ function stream_results(
         finally
             stop_ws[] = true
             wakeup !== nothing && close(wakeup)
-            _ws_close_safe(ws_ref[])
+            _ws_close_safe(ws_ref[]; immediate = true)
             ws_task !== nothing && yield()
         end
     end

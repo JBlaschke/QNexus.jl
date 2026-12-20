@@ -2646,6 +2646,369 @@ end
         finally
             close(idle_srv)
         end
+
+        # Silent loopback WS server on terminal frame (never echoes close)
+        term_release = Base.Event()
+        term_srv = HTTP.WebSockets.listen!("127.0.0.1", 0) do ws
+            HTTP.WebSockets.send(
+                ws, JSON.json(Dict("status" => "COMPLETED", "message" => "ok"))
+            )
+            wait(term_release)
+        end
+        try
+            term_port = hasproperty(term_srv, :bound_address) ?
+                parse(Int, split(string(term_srv.bound_address), ':')[end]) :
+                Int(HTTP.port(term_srv))
+            term_cfg = NexusConfig(;
+                protocol = "http", domain = "127.0.0.1",
+                port = term_port, verify_ssl = false, store_tokens = false
+            )
+            term_cl = NexusClient(;
+                config        = term_cfg,
+                access_token  = "tok",
+                refresh_token = "oat",
+                load_tokens   = false
+            )
+            t_term = time()
+            term_st = wait_for(
+                ws_job;
+                strategy = WebsocketStrategy(; ping_interval = nothing),
+                client   = term_cl
+            )
+            @test term_st.status == COMPLETED
+            @test (time() - t_term) < 1.5
+        finally
+            notify(term_release)
+            close(term_srv)
+        end
+
+        # Silent loopback WS server on HybridStrategy timeout (never echoes close)
+        silent_release = Base.Event()
+        silent_srv = HTTP.WebSockets.listen!("127.0.0.1", 0) do ws
+            HTTP.WebSockets.send(
+                ws, JSON.json(Dict("status" => "QUEUED", "message" => "idle"))
+            )
+            wait(silent_release)
+        end
+        try
+            silent_port = hasproperty(silent_srv, :bound_address) ?
+                parse(Int, split(string(silent_srv.bound_address), ':')[end]) :
+                Int(HTTP.port(silent_srv))
+            silent_cfg = NexusConfig(;
+                protocol = "http", domain = "127.0.0.1",
+                port = silent_port, verify_ssl = false, store_tokens = false
+            )
+            silent_polls = Ref(0)
+            silent_cl = NexusClient(;
+                config        = silent_cfg,
+                access_token  = "tok",
+                refresh_token = "oat",
+                transport     = (m, u, h, b) -> begin
+                    silent_polls[] += 1
+                    json_resp(
+                        200, Dict("status" => "COMPLETED", "message" => "fb")
+                    )
+                end,
+                ws_transport  = (handler, u, h) -> default_ws_transport(
+                    handler, u, h; verify_ssl = false, connect_timeout = 5.0
+                ),
+                load_tokens   = false
+            )
+            t_silent = time()
+            silent_st = wait_for(
+                ws_job;
+                strategy = HybridStrategy(;
+                    websocket_timeout = 0.15,
+                    ping_interval     = nothing,
+                    sleep_fn          = _ -> nothing
+                ),
+                client   = silent_cl
+            )
+            @test silent_st.status == COMPLETED
+            @test silent_polls[] == 1
+            @test (time() - t_silent) < 1.5
+        finally
+            notify(silent_release)
+            close(silent_srv)
+        end
+    end
+
+    @testset "Concurrent Batch Execution" begin
+        proj_id = uuid4()
+        job_id  = uuid4()
+        cjob_id = uuid4()
+        proj = ProjectRef(proj_id, Annotations(; name = "p-conc"), nothing, false)
+        cfg = NexusConfig(;
+            protocol = "https", domain = "mock.nexus.test",
+            port = 443, store_tokens = false
+        )
+        n_items = 8
+        envs = [
+            Vector{UInt8}(codeunits("HUGRiHJvitem-$i"))
+            for i in 1:n_items
+        ]
+        hugr_ids = [uuid4() for _ in 1:n_items]
+        res_ids  = [uuid4() for _ in 1:n_items]
+        circ_ids = [uuid4() for _ in 1:4]
+        out_cids = [uuid4() for _ in 1:4]
+        comp_ids = [uuid4() for _ in 1:4]
+
+        state_lock     = ReentrantLock()
+        active_uploads = Threads.Atomic{Int}(0)
+        peak_uploads   = Threads.Atomic{Int}(0)
+        active_dls     = Threads.Atomic{Int}(0)
+        peak_dls       = Threads.Atomic{Int}(0)
+        upload_props   = Dict{String,Any}[]
+        dl_scopes      = String[]
+        submitted_pids = String[]
+        fail_res_id    = Ref{Union{UUID,Nothing}}(nothing)
+
+        update_peak! = (peak, val) -> begin
+            while true
+                cur = peak[]
+                val <= cur && break
+                Threads.atomic_cas!(peak, cur, val) === cur && break
+            end
+        end
+
+        conc_tr = (method, url, headers, body) -> begin
+            uri = URIs.URI(url)
+            q = URIs.queryparams(uri)
+            b = isempty(body) ? nothing : JSON.parse(String(copy(body)))
+            if method == "POST" && uri.path == "/api/hugr/v1beta2"
+                cur = Threads.atomic_add!(active_uploads, 1) + 1
+                update_peak!(peak_uploads, cur)
+                try
+                    sleep(0.06)
+                    nm = b["data"]["attributes"]["name"]
+                    idx = parse(Int, split(nm, '_')[end])
+                    props = b["data"]["attributes"]["properties"]
+                    lock(state_lock) do
+                        push!(upload_props, Dict{String,Any}(props))
+                    end
+                    return json_resp(201, Dict(
+                        "data" => make_hugr_data(
+                            hugr_ids[idx], nm, proj_id,
+                            b["data"]["attributes"]["contents"]
+                        )
+                    ))
+                finally
+                    Threads.atomic_sub!(active_uploads, 1)
+                end
+            elseif method == "POST" && uri.path == "/api/circuits/v1beta2"
+                sleep(0.03)
+                nm = b["data"]["attributes"]["name"]
+                idx = parse(Int, split(nm, '_')[end])
+                return json_resp(201, Dict(
+                    "data" => Dict(
+                        "type" => "circuit",
+                        "id"   => string(circ_ids[idx]),
+                        "attributes" => Dict(
+                            "name"       => nm,
+                            "properties" => Dict{String,Any}(),
+                            "timestamps" => SAMPLE_TS
+                        )
+                    )
+                ))
+            elseif method == "POST" && uri.path == "/api/jobs/v1beta3"
+                jt = b["data"]["attributes"]["job_type"]
+                if jt == "execute"
+                    items = b["data"]["attributes"]["definition"]["items"]
+                    lock(state_lock) do
+                        empty!(submitted_pids)
+                        for it in items
+                            push!(submitted_pids, String(it["program_id"]))
+                        end
+                    end
+                    return json_resp(202, Dict(
+                        "data" => make_job_data(job_id, proj_id, "SUBMITTED")
+                    ))
+                end
+                return json_resp(202, Dict(
+                    "data" => make_job_data(
+                        cjob_id, proj_id, "SUBMITTED"; job_type = "compile"
+                    )
+                ))
+            elseif method == "GET" &&
+                   uri.path == "/api/jobs/v1beta3/$job_id/attributes/status"
+                return json_resp(200, Dict("status" => "COMPLETED", "message" => "ok"))
+            elseif method == "GET" &&
+                   uri.path == "/api/jobs/v1beta3/$cjob_id/attributes/status"
+                return json_resp(200, Dict("status" => "COMPLETED", "message" => "ok"))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$job_id"
+                items = [
+                    Dict(
+                        "program_id"  => string(hugr_ids[i]),
+                        "result_id"   => string(res_ids[i]),
+                        "result_type" => "QSYS",
+                        "item_id"     => i,
+                        "status"      => Dict(
+                            "status" => "COMPLETED", "message" => "ok"
+                        )
+                    )
+                    for i in 1:n_items
+                ]
+                return json_resp(200, Dict(
+                    "data" => make_job_data(
+                        job_id, proj_id, "COMPLETED"; items = items
+                    )
+                ))
+            elseif method == "GET" && uri.path == "/api/jobs/v1beta3/$cjob_id"
+                items = [
+                    Dict(
+                        "program_id"          => string(circ_ids[i]),
+                        "compilation_id"      => string(comp_ids[i]),
+                        "compiled_circuit_id" => string(out_cids[i]),
+                        "item_id"             => i,
+                        "status"              => Dict(
+                            "status" => "COMPLETED", "message" => "ok"
+                        )
+                    )
+                    for i in 1:4
+                ]
+                return json_resp(200, Dict(
+                    "data" => make_job_data(
+                        cjob_id, proj_id, "COMPLETED";
+                        items = items, job_type = "compile"
+                    )
+                ))
+            elseif method == "GET" &&
+                   startswith(uri.path, "/api/qsys_results/v1beta2/partial/")
+                rid_str = split(uri.path, '/')[end]
+                rid = UUID(rid_str)
+                if fail_res_id[] == rid
+                    return json_resp(500, Dict("error" => "boom"))
+                end
+                idx = findfirst(==(rid), res_ids)
+                if get(q, "chunk_number", "0") == "0"
+                    cur = Threads.atomic_add!(active_dls, 1) + 1
+                    update_peak!(peak_dls, cur)
+                    try
+                        sleep(0.06)
+                        sc = get(q, "scope", "")
+                        lock(state_lock) do
+                            push!(dl_scopes, sc)
+                        end
+                        return json_resp(200, Dict(
+                            "data" => Dict(
+                                "id"   => rid_str,
+                                "type" => "partialqsysresult",
+                                "attributes" => Dict(
+                                    "results" => [[["idx", idx]]]
+                                )
+                            )
+                        ))
+                    finally
+                        Threads.atomic_sub!(active_dls, 1)
+                    end
+                end
+                return json_resp(404, Dict("error" => "done"))
+            elseif method == "GET" &&
+                   startswith(uri.path, "/api/circuits/v1beta2/")
+                cid = UUID(split(uri.path, '/')[end])
+                idx = findfirst(==(cid), out_cids)
+                sleep(0.03)
+                return json_resp(200, Dict(
+                    "data" => Dict(
+                        "type" => "circuit",
+                        "id"   => string(cid),
+                        "attributes" => Dict(
+                            "name"       => "opt_$idx",
+                            "properties" => Dict{String,Any}(),
+                            "timestamps" => SAMPLE_TS
+                        )
+                    )
+                ))
+            end
+            return json_resp(404, Dict("error" => "nope $method $(uri.path)"))
+        end
+
+        conc_cl = NexusClient(;
+            config = cfg, access_token = "t", refresh_token = "o",
+            transport = conc_tr, load_tokens = false
+        )
+
+        # Concurrent batch execute preserves order, cap, and task-local context
+        batch_res = with_properties(Dict("batch_tag" => "vqe")) do
+            with_scope("org_admin") do
+                execute(
+                    envs, 10, HeliosConfig(; system_name = "Helios-1E");
+                    name            = "batch",
+                    project         = proj,
+                    max_concurrency = 4,
+                    sleep_fn        = _ -> nothing,
+                    client          = conc_cl
+                )
+            end
+        end
+        @test length(batch_res) == n_items
+        @test [as_dict(r[1])["idx"] for r in batch_res] == collect(1:n_items)
+        @test submitted_pids == [string(id) for id in hugr_ids]
+        @test 2 <= peak_uploads[] <= 4
+        @test 2 <= peak_dls[] <= 4
+        @test length(upload_props) == n_items
+        @test all(p -> get(p, "batch_tag", nothing) == "vqe", upload_props)
+        @test length(dl_scopes) == n_items
+        @test all(==("org_admin"), dl_scopes)
+
+        # Invalid max_concurrency fails synchronously
+        @test_throws ArgumentError execute(
+            envs, 10, HeliosConfig(; system_name = "Helios-1E");
+            name = "bad", project = proj, max_concurrency = 0, client = conc_cl
+        )
+        st_sub = JobStatus(
+            SUBMITTED, "", nothing, nothing, nothing, nothing,
+            nothing, nothing, nothing, nothing, nothing
+        )
+        ejob = ExecuteJobRef(
+            job_id, Annotations(; name = "e"),
+            SUBMITTED, "", st_sub, proj, nothing
+        )
+        @test_throws ArgumentError stream_results(
+            ejob; max_concurrency = 0, client = conc_cl
+        )
+
+        # Unwrapped exception propagation on download failure
+        fail_res_id[] = res_ids[3]
+        @test_throws ResourceFetchFailed execute(
+            envs, 10, HeliosConfig(; system_name = "Helios-1E");
+            name            = "fail",
+            project         = proj,
+            max_concurrency = 4,
+            sleep_fn        = _ -> nothing,
+            client          = conc_cl
+        )
+        fail_res_id[] = nothing
+
+        # resume_job and compile_circuit preserve batch ordering
+        resumed_batch = resume_job(
+            ejob; max_concurrency = 4, sleep_fn = _ -> nothing, client = conc_cl
+        )
+        @test length(resumed_batch) == n_items
+        @test [as_dict(r[1])["idx"] for r in resumed_batch] == collect(1:n_items)
+
+        local_circs = [
+            Dict("commands" => Any[], "qubits" => Any[], "bits" => Any[])
+            for _ in 1:4
+        ]
+        compiled_batch = compile_circuit(
+            local_circs, QuantinuumConfig(; device_name = "H2-1E");
+            name            = "cb",
+            project         = proj,
+            max_concurrency = 2,
+            sleep_fn        = _ -> nothing,
+            client          = conc_cl
+        )
+        @test [c.id for c in compiled_batch] == out_cids
+
+        cjob = CompileJobRef(
+            cjob_id, Annotations(; name = "cb"),
+            SUBMITTED, "", st_sub, proj, nothing
+        )
+        resumed_circs = resume_job(
+            cjob; max_concurrency = 2, sleep_fn = _ -> nothing, client = conc_cl
+        )
+        @test [c.id for c in resumed_circs] == out_cids
     end
 
     @testset "QNexusGuppyExt (Stub Guppy)" begin

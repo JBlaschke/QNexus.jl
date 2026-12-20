@@ -176,14 +176,16 @@ end
         strategy = nothing, on_status = nothing,
         initial_interval = 1.0, backoff_factor = 1.5,
         max_interval_queued = 30.0, max_interval_running = 10.0,
-        sleep_fn = sleep, scope = nothing, client = default_client()
+        sleep_fn = sleep, max_concurrency = 8, scope = nothing,
+        client = default_client()
     )
 
 Refresh a previously submitted [`ExecuteJobRef`](@ref) or
 [`CompileJobRef`](@ref) (or checkpoint path saved with [`save_job_ref`](@ref))
 from Nexus, optionally wait for completion, and download its results
 ([`QsysResult`](@ref)s for execute jobs, [`CircuitRef`](@ref)s for compile
-jobs). When `download = false`, returns the refreshed job reference.
+jobs). When `download = false`, returns the refreshed job reference. Batch
+result downloads run concurrently up to `max_concurrency`.
 """
 function resume_job(
             job::ExecuteJobRef;
@@ -199,6 +201,7 @@ function resume_job(
             max_interval_queued::Real                     = 30.0,
             max_interval_running::Real                    = 10.0,
             sleep_fn                                      = sleep,
+            max_concurrency::Int                          = 8,
             scope::Union{AbstractString,Nothing}          = nothing,
             client::NexusClient = default_client()
         )
@@ -227,25 +230,29 @@ function resume_job(
         scope            = scope,
         client           = client
     )
-    out = allow_incomplete ?
-        Union{QsysResult,IncompleteJobItemRef}[] : QsysResult[]
-    for r in res_refs
-        if r isa ExecutionResultRef
-            push!(
-                out,
-                download_result(
-                    r; version = version, scope = scope, client = client
-                )
-            )
-        elseif allow_incomplete
-            push!(out, r)
-        else
-            throw(ResourceFetchFailed(
-                "Job item $(r.job_item_integer_id) is incomplete " *
-                "(status: $(r.last_status))."
-            ))
+    if !allow_incomplete
+        for r in res_refs
+            if !(r isa ExecutionResultRef)
+                throw(ResourceFetchFailed(
+                    "Job item $(r.job_item_integer_id) is incomplete " *
+                    "(status: $(r.last_status))."
+                ))
+            end
         end
     end
+    raw_out = _map_concurrent(
+        res_refs; max_concurrency = max_concurrency
+    ) do r
+        if r isa ExecutionResultRef
+            return download_result(
+                r; version = version, scope = scope, client = client
+            )
+        end
+        return r
+    end
+    out = allow_incomplete ?
+        Union{QsysResult,IncompleteJobItemRef}[x for x in raw_out] :
+        QsysResult[x for x in raw_out]
     return out
 end
 
@@ -262,6 +269,7 @@ function resume_job(
             max_interval_queued::Real                     = 30.0,
             max_interval_running::Real                    = 10.0,
             sleep_fn                                      = sleep,
+            max_concurrency::Int                          = 8,
             scope::Union{AbstractString,Nothing}          = nothing,
             client::NexusClient = default_client()
         )
@@ -290,23 +298,27 @@ function resume_job(
         scope            = scope,
         client           = client
     )
-    out = allow_incomplete ?
-        Union{CircuitRef,IncompleteJobItemRef}[] : CircuitRef[]
-    for r in res_refs
-        if r isa CompilationResultRef
-            push!(
-                out,
-                get_compilation_output(r; scope = scope, client = client)
-            )
-        elseif allow_incomplete
-            push!(out, r)
-        else
-            throw(ResourceFetchFailed(
-                "Compile job item $(r.job_item_integer_id) is incomplete " *
-                "(status: $(r.last_status))."
-            ))
+    if !allow_incomplete
+        for r in res_refs
+            if !(r isa CompilationResultRef)
+                throw(ResourceFetchFailed(
+                    "Compile job item $(r.job_item_integer_id) is incomplete " *
+                    "(status: $(r.last_status))."
+                ))
+            end
         end
     end
+    raw_out = _map_concurrent(
+        res_refs; max_concurrency = max_concurrency
+    ) do r
+        if r isa CompilationResultRef
+            return get_compilation_output(r; scope = scope, client = client)
+        end
+        return r
+    end
+    out = allow_incomplete ?
+        Union{CircuitRef,IncompleteJobItemRef}[x for x in raw_out] :
+        CircuitRef[x for x in raw_out]
     return out
 end
 
