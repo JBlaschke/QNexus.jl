@@ -4,12 +4,12 @@ function _auth_response_check(resp::RawResponse, description::AbstractString)
     if resp.status == 401
         throw(AuthenticationError(
             "Authorization failure attempting: $description.\n" *
-            "Server Response: $(_body_text(resp))"
+            "Server Response: $(_format_api_error(_body_text(resp)))"
         ))
     elseif resp.status != 200
         throw(AuthenticationError(
             "HTTP $(resp.status) attempting: $description.\n" *
-            "Server Response: $(_body_text(resp))"
+            "Server Response: $(_format_api_error(_body_text(resp)))"
         ))
     end
 end
@@ -305,7 +305,7 @@ function login_with_token(
         throw(AuthenticationError("Refresh token is invalid or expired."))
     elseif resp.status < 200 || resp.status >= 300
         throw(AuthenticationError(
-            "Token refresh failed (HTTP $(resp.status)): $(_body_text(resp))"
+            "Token refresh failed (HTTP $(resp.status)): $(_format_api_error(_body_text(resp)))"
         ))
     end
     new_id  = _extract_cookie(resp.headers, "myqos_id")

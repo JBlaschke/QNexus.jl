@@ -543,7 +543,7 @@ function _refresh_access_token!(
         elseif resp.status < 200 || resp.status >= 300
             throw(AuthenticationError(
                 "Token refresh failed (HTTP $(resp.status)): " *
-                _body_text(resp)
+                _format_api_error(_body_text(resp))
             ))
         end
         new_id  = _extract_cookie(resp.headers, "myqos_id")

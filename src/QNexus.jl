@@ -125,4 +125,9 @@ export list_devices, device_status
 # Tables & Display
 export NexusTable, to_row, to_table, df
 
+function __init__()
+    _register_error_hints()
+    return nothing
+end
+
 end # module QNexus

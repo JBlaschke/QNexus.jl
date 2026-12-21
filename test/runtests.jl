@@ -3119,4 +3119,129 @@ end
         end
     end
 
+    @testset "Error Formatting & Hints" begin
+        # 1. HTTP 400 missing emulator_config
+        raw_400 = """{"message":"Helios emulation must have an emulator_config set."}"""
+        e400 = ResourceCreateFailed(raw_400, 400)
+        @test e400.msg == raw_400
+        s400 = sprint(showerror, e400)
+        @test occursin("ResourceCreateFailed (HTTP 400): Helios emulation must have an emulator_config set.", s400)
+        @test !occursin("{\"message\"", s400)
+        @test occursin("Hint:", s400)
+        @test occursin("HeliosEmulatorConfig", s400)
+
+        # 2. HTTP 422 FastAPI/Pydantic detail array (DepolarizingErrorModel on Helios-1E)
+        raw_422 = """{"detail":[{"type":"value_error","loc":["body","data","attributes","execute","definition","backend_config","HeliosConfig"],"msg":"Value error, DepolarizingErrorModel is only available for emulators in: ['Helios-1E-lite']","input":{"attempt_batching":false,"emulator_config":{"error_model":{"p_1q":0.01,"p_2q":0.05,"p_init":0.0,"p_meas":0.02,"type":"DepolarizingErrorModel"},"n_qubits":4,"runtime":{"type":"HeliosRuntime"},"simulator":{"type":"StatevectorSimulator"}},"system_name":"Helios-1E","type":"HeliosConfig"},"ctx":{"error":{}}}]}"""
+        e422 = ResourceCreateFailed(raw_422, 422)
+        @test e422.msg == raw_422
+        s422 = sprint(showerror, e422)
+        @test occursin("backend_config.HeliosConfig: DepolarizingErrorModel is only available for emulators in: ['Helios-1E-lite']", s422)
+        @test !occursin("Value error, ", s422)
+        @test !occursin("\"input\"", s422)
+        @test occursin("Hint:", s422)
+        @test occursin("QSystemErrorModel()", s422)
+        @test occursin("Helios-1E-lite", s422)
+
+        # 3. Multi-item FastAPI validation error array with integer index in loc
+        raw_multi = JSON.json(Dict(
+            "detail" => [
+                Dict(
+                    "loc" => ["body", "data", "attributes", "definition", "items", 0, "n_shots"],
+                    "msg" => "Assertion failed, must be positive"
+                ),
+                Dict(
+                    "loc" => ["body", "data", "attributes", "name"],
+                    "msg" => "field required"
+                )
+            ]
+        ))
+        s_multi = sprint(showerror, ResourceCreateFailed(raw_multi, 422))
+        @test occursin("  • items[0].n_shots: must be positive", s_multi)
+        @test occursin("  • name: field required", s_multi)
+
+        # 4. Additional JSON shapes and non-JSON/malformed fallbacks
+        @test sprint(showerror, ResourceFetchFailed("""{"detail":"Not found"}""", 404)) ==
+            "ResourceFetchFailed (HTTP 404): Not found"
+        @test sprint(showerror, ResourceCreateFailed("""{"errors":[{"title":"Forbidden","detail":"No access","code":"14"}]}""", 400)) ==
+            "ResourceCreateFailed (HTTP 400): Forbidden: No access (code: 14)"
+        @test sprint(showerror, ResourceFetchFailed("""{"error":"invalid_grant","error_description":"Token expired"}""", 400)) ==
+            "ResourceFetchFailed (HTTP 400): invalid_grant: Token expired"
+        @test sprint(showerror, ResourceFetchFailed("Gateway Timeout", 504)) ==
+            "ResourceFetchFailed (HTTP 504): Gateway Timeout"
+        @test sprint(showerror, ResourceFetchFailed("{not json", 500)) ==
+            "ResourceFetchFailed (HTTP 500): {not json"
+        @test sprint(showerror, ResourceFetchFailed("{\"message\":\"boom\",\"code\":42}", 500)) ==
+            "ResourceFetchFailed (HTTP 500): boom (code: 42)"
+        @test sprint(showerror, ResourceFetchFailed("null", 500)) ==
+            "ResourceFetchFailed (HTTP 500): null"
+
+        # 5. HTTP 401 and 403 hints
+        s401 = sprint(showerror, ResourceFetchFailed("""{"detail":"Unauthorized"}""", 401))
+        @test occursin("ResourceFetchFailed (HTTP 401): Unauthorized", s401)
+        @test occursin("Hint:", s401) && occursin("login()", s401)
+
+        s403_u = sprint(showerror, ResourceUpdateFailed("""{"detail":"Forbidden"}""", 403))
+        @test occursin("ResourceUpdateFailed (HTTP 403): Forbidden", s403_u)
+        @test occursin("Hint:", s403_u) && occursin("user_group", s403_u)
+
+        s403_d = sprint(showerror, ResourceDeleteFailed("""{"detail":"Forbidden"}""", 403))
+        @test occursin("ResourceDeleteFailed (HTTP 403): Forbidden", s403_d)
+        @test occursin("Hint:", s403_d) && occursin("user_group", s403_d)
+
+        # 6. JobError hints & _format_job_error_msg without "nothing"
+        je = JobError("Job abc finished with status ERROR: You do not have access to this machine (code: 14)")
+        s_je = sprint(showerror, je)
+        @test occursin("Hint:", s_je)
+        @test occursin("list_devices()", s_je)
+        @test occursin("user_group", s_je)
+
+        dummy_job = (id = uuid4(),)
+        empty_st = QNexus.JobStatus(
+            ERROR, "", nothing, nothing, nothing, nothing,
+            nothing, nothing, nothing, nothing, nothing
+        )
+        msg_empty = QNexus._format_job_error_msg(dummy_job, empty_st)
+        @test msg_empty == "Job $(dummy_job.id) finished with status ERROR."
+        @test !occursin("nothing", msg_empty)
+
+        json_st = QNexus.JobStatus(
+            ERROR, "fallback", """{"message":"Bad input","code":7}""",
+            nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing
+        )
+        @test QNexus._format_job_error_msg(dummy_job, json_st) ==
+            "Job $(dummy_job.id) finished with status ERROR: Bad input (code: 7)"
+
+        # 7. MethodError hints for misplaced backend config arguments
+        err1 = try
+            execute("dummy", 1000, HeliosEmulatorConfig(); name = "bell")
+            nothing
+        catch e
+            e
+        end
+        @test err1 isa MethodError
+        s_err1 = sprint(showerror, err1)
+        @test occursin("Hint:", s_err1)
+        @test occursin("HeliosConfig", s_err1)
+
+        err2 = try
+            start_execute_job("dummy", 1000, DepolarizingErrorModel(); name = "bell")
+            nothing
+        catch e
+            e
+        end
+        @test err2 isa MethodError
+        s_err2 = sprint(showerror, err2)
+        @test occursin("Hint:", s_err2)
+        @test occursin("SeleneConfig", s_err2)
+
+        # 8. TypeError hint for keyword argument backend_config
+        te = TypeError(
+            Symbol("keyword argument"), :backend_config,
+            AbstractBackendConfig, HeliosEmulatorConfig()
+        )
+        s_te = sprint(showerror, te)
+        @test occursin("Hint:", s_te)
+        @test occursin("HeliosConfig", s_te)
+    end
+
 end

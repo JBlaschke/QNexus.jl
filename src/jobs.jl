@@ -385,15 +385,20 @@ function _is_wait_finished(st::JobStatus, wait_for_status::JobStatusEnum)::Bool
     return !(st.status in WAITING_STATUS) || st.status == wait_for_status
 end
 
+function _format_job_error_msg(job, st::JobStatus)::String
+    raw = (st.error_detail !== nothing && !isempty(strip(st.error_detail))) ?
+        st.error_detail : st.message
+    if raw === nothing || isempty(strip(raw))
+        return "Job $(job.id) finished with status $(st.status)."
+    end
+    return "Job $(job.id) finished with status $(st.status): $(_format_api_error(raw))"
+end
+
 function _check_terminal_status(
             job, st::JobStatus, wait_for_status::JobStatusEnum
         )::JobStatus
     if st.status in _TERMINAL_ERROR_STATUS && st.status != wait_for_status
-        detail = st.error_detail === nothing ? st.message : st.error_detail
-        throw(JobError(
-            "Job $(job.id) finished with status $(st.status): $detail",
-            st
-        ))
+        throw(JobError(_format_job_error_msg(job, st), st))
     end
     return st
 end
@@ -1636,13 +1641,7 @@ function stream_results(
 
                 if !(st.status in WAITING_STATUS)
                     if st.status in _TERMINAL_ERROR_STATUS
-                        detail = st.error_detail === nothing ?
-                            st.message : st.error_detail
-                        throw(JobError(
-                            "Job $(job.id) finished with status " *
-                            "$(st.status): $detail",
-                            st
-                        ))
+                        throw(JobError(_format_job_error_msg(job, st), st))
                     end
                     break
                 end
@@ -1699,13 +1698,7 @@ function stream_results(
                             )
                             if !(st2.status in WAITING_STATUS)
                                 if st2.status in _TERMINAL_ERROR_STATUS
-                                    detail = st2.error_detail === nothing ?
-                                        st2.message : st2.error_detail
-                                    throw(JobError(
-                                        "Job $(job.id) finished with status " *
-                                        "$(st2.status): $detail",
-                                        st2
-                                    ))
+                                    throw(JobError(_format_job_error_msg(job, st2), st2))
                                 end
                                 break
                             end
